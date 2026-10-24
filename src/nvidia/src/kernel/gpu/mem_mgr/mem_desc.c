@@ -1192,8 +1192,22 @@ memdescAlloc
         return status;
     }
 
-    // Actually allocate the memory
-    NV_CHECK_OK(status, LEVEL_ERROR, _memdescAllocInternal(pMemDesc));
+    //
+    // Actually allocate the memory. The caller of a fail-fast allocation
+    // retries with smaller pages when it runs out of memory, so that
+    // failure is not an error. Other errors are.
+    //
+    status = _memdescAllocInternal(pMemDesc);
+    if (status == NV_ERR_NO_MEMORY &&
+        memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_FAIL_FAST))
+    {
+        NV_PRINTF(LEVEL_INFO, "Fail-fast allocation out of memory, the caller retries\n");
+    }
+    else if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "_memdescAllocInternal() failed: %s (0x%x)\n",
+                  nvstatusToString(status), status);
+    }
 
     if (status != NV_OK)
     {
