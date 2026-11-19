@@ -39,6 +39,7 @@
 #include "mem_mgr/gpu_vaspace.h"
 #include "kernel/rmapi/mapping_list.h"
 #include "rmapi/rmapi_specific.h"
+#include "nv-vram-pressure.h"
 
 #include "class/cl0070.h" // NV01_MEMORY_VIRTUAL
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
@@ -1823,6 +1824,7 @@ virtmemUnmapFrom_IMPL
             NV_PRINTF(LEVEL_ERROR,
                       "Unmap of unregistered DMA mapping range [0x%llX, 0x%llX); ignoring.\n",
                       dmaOffset, unmapEnd);
+            os_vram_pressure_event(NV_VRAM_PRESSURE_DMA_UNMAP_UNREGISTERED, pParams->size);
             return NV_OK;
         }
     }
