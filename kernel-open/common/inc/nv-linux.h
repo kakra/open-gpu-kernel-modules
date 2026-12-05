@@ -1281,6 +1281,27 @@ typedef struct nv_hwmon_s
     unsigned long heartbeat_jiffies;
     NvBool stale;                   /* GSP stopped updating, don't ask again before retry_jiffies */
     unsigned long retry_jiffies;
+
+    /*
+     * The latest snapshot, served to reads until GSP's next poll is due,
+     * see nv_hwmon_cached().
+     */
+    nv_hwmon_reading_t cache[NV_HWMON_SENSOR_COUNT];
+    NvBool cache_valid;
+    NvU64 cache_ns;                 /* ktime_get_ns() when it was taken */
+    NvU64 cache_gsp_ts;             /* newest polled RUSD timestamp in it */
+    NvU32 poll_interval_ms;         /* GSP's poll interval then, 0 unknown */
+    /*
+     * ktime_get_ns() minus GSP's timestamp of the same poll, estimated as
+     * the smallest difference seen when a new poll turned up: a read always
+     * comes after the write. Restarted every NV_HWMON_OFFSET_WINDOW so that
+     * clock drift and a reset GPU timer are followed.
+     */
+    NvBool gsp_ts_ns;               /* two polls lay one interval apart */
+    NvBool gsp_offset_valid;
+    NvS64 gsp_offset;
+    NvS64 gsp_offset_window_min;
+    NvU64 gsp_offset_window_start;
 } nv_hwmon_t;
 
 typedef struct nv_linux_state_s {

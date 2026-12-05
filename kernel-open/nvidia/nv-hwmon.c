@@ -62,6 +62,14 @@
 #define NV_HWMON_WRITE_RETRY_MIN_US 200
 #define NV_HWMON_WRITE_RETRY_MAX_US 400
 
+/*
+ * A read of a polled sensor is served from the latest snapshot until GSP's
+ * next poll is due by its own timestamps, instead of copying the page for
+ * every sysfs file. This is the window that keeps the estimate of the clock
+ * offset between the host and GSP.
+ */
+#define NV_HWMON_OFFSET_WINDOW_NS   (10ULL * NSEC_PER_SEC)
+
 #define NV_HWMON_PROBE_DELAY        (HZ)
 #define NV_HWMON_PROBE_TRIES        5
 #define NV_HWMON_RETRY_DELAY        (10 * HZ)
@@ -94,11 +102,120 @@ static NV_STATUS nv_hwmon_set_polling(nv_linux_state_t *nvl, NvBool enable, NvBo
     return status;
 }
 
+/*
+ * Keep a snapshot for nv_hwmon_cached(), and learn the clock offset to GSP
+ * from it when it holds a new poll. Called with nvl->hwmon.lock held.
+ */
+static void nv_hwmon_cache_store(nv_hwmon_t *hw,
+                                 const nv_hwmon_reading_t *readings,
+                                 NvU32 poll_interval_ms)
+{
+    NvU64 now = ktime_get_ns();
+    NvU64 gsp_ts = 0;
+    NvS64 offset;
+    unsigned int i;
+
+    for (i = 0; i < NV_HWMON_SENSOR_COUNT; i++)
+    {
+        if (nv_hwmon_sensor_polled(i) && (readings[i].timestamp > gsp_ts))
+        {
+            gsp_ts = readings[i].timestamp;
+        }
+    }
+
+    if ((gsp_ts != 0) && (!hw->cache_valid || (gsp_ts != hw->cache_gsp_ts)))
+    {
+        /*
+         * The timestamps are only used once two polls in a row lie about
+         * one interval apart, i.e. they count nanoseconds.
+         */
+        if (hw->cache_valid && (hw->cache_gsp_ts != 0) && (gsp_ts > hw->cache_gsp_ts) &&
+            (poll_interval_ms != 0))
+        {
+            NvU64 delta = gsp_ts - hw->cache_gsp_ts;
+            NvU64 interval_ns = (NvU64)poll_interval_ms * NSEC_PER_MSEC;
+
+            if ((delta >= interval_ns / 2) && (delta <= interval_ns + interval_ns / 2))
+            {
+                hw->gsp_ts_ns = NV_TRUE;
+            }
+        }
+
+        offset = (NvS64)(now - gsp_ts);
+
+        if (!hw->gsp_offset_valid ||
+            (now - hw->gsp_offset_window_start > NV_HWMON_OFFSET_WINDOW_NS))
+        {
+            /* A new window: the old minimum may be from before a drift */
+            hw->gsp_offset = hw->gsp_offset_valid ?
+                             min(hw->gsp_offset_window_min, offset) : offset;
+            hw->gsp_offset_window_min = offset;
+            hw->gsp_offset_window_start = now;
+            hw->gsp_offset_valid = NV_TRUE;
+        }
+        else
+        {
+            hw->gsp_offset_window_min = min(hw->gsp_offset_window_min, offset);
+            hw->gsp_offset = min(hw->gsp_offset, offset);
+        }
+    }
+
+    memcpy(hw->cache, readings, sizeof(hw->cache));
+    hw->cache_valid = NV_TRUE;
+    hw->cache_ns = now;
+    hw->cache_gsp_ts = gsp_ts;
+    hw->poll_interval_ms = poll_interval_ms;
+}
+
+/*
+ * Serve a polled sensor from the latest snapshot while it is still GSP's
+ * newest poll: GSP polls the page every poll_interval_ms (RM's interval,
+ * the shortest any RUSD client asked for), so before the next poll is due
+ * the page holds nothing newer, and not reading it also keeps the read out
+ * of GSP's write. The cache is never older than one interval, also when
+ * the offset estimate is off. Called with nvl->hwmon.lock held.
+ */
+static NvBool nv_hwmon_cached(nv_hwmon_t *hw, nv_hwmon_sensor_t sensor, long *val)
+{
+    NvU64 interval_ns = (NvU64)hw->poll_interval_ms * NSEC_PER_MSEC;
+    NvU64 now;
+    NvS64 due;
+
+    if (!hw->cache_valid || !hw->polling || !hw->gsp_offset_valid || !hw->gsp_ts_ns ||
+        (interval_ns == 0) || (hw->cache_gsp_ts == 0) ||
+        (hw->cache[sensor].timestamp == 0))
+    {
+        return NV_FALSE;
+    }
+
+    now = ktime_get_ns();
+    if (now - hw->cache_ns >= interval_ns)
+    {
+        return NV_FALSE;
+    }
+
+    /*
+     * When the next poll of this sensor is due, in host time. Its own
+     * timestamp: a snapshot taken during GSP's write holds fields of the
+     * new poll beside fields still of the old one.
+     */
+    due = (NvS64)(hw->cache[sensor].timestamp + interval_ns) + hw->gsp_offset;
+    if ((NvS64)now >= due)
+    {
+        return NV_FALSE;
+    }
+
+    *val = hw->cache[sensor].value;
+
+    return NV_TRUE;
+}
+
 static int nv_hwmon_snapshot(nv_linux_state_t *nvl,
                              nv_hwmon_reading_t *readings,
                              NvU64 *heartbeat)
 {
     nvidia_stack_t *sp = NULL;
+    NvU32 poll_interval_ms;
     unsigned int i;
 
     if (nv_kmem_cache_alloc_stack(&sp) != 0)
@@ -106,9 +223,11 @@ static int nv_hwmon_snapshot(nv_linux_state_t *nvl,
         return -ENOMEM;
     }
 
-    rm_hwmon_read(sp, NV_STATE_PTR(nvl), readings);
+    rm_hwmon_read(sp, NV_STATE_PTR(nvl), readings, &poll_interval_ms);
 
     nv_kmem_cache_free_stack(sp);
+
+    nv_hwmon_cache_store(&nvl->hwmon, readings, poll_interval_ms);
 
     /* Any changed timestamp means GSP is still writing the page */
     *heartbeat = 0;
@@ -169,6 +288,12 @@ static int nv_hwmon_get(nv_linux_state_t *nvl, nv_hwmon_sensor_t sensor, long *v
     if (!pm_runtime_active(nvl->dev))
     {
         return -ENODATA;
+    }
+
+    if (nv_hwmon_sensor_polled(sensor) && nv_hwmon_cached(hw, sensor, val))
+    {
+        hw->last_read = jiffies;
+        return 0;
     }
 
     /* Taken before polling starts so the first new sample counts as fresh */
@@ -657,6 +782,10 @@ void nv_hwmon_init(nv_linux_state_t *nvl)
     hw->heartbeat_jiffies = jiffies;
     hw->stale = NV_FALSE;
     hw->retry_jiffies = jiffies;
+    hw->cache_valid = NV_FALSE;
+    hw->poll_interval_ms = 0;
+    hw->gsp_offset_valid = NV_FALSE;
+    hw->gsp_ts_ns = NV_FALSE;
     mutex_init(&hw->lock);
     INIT_DELAYED_WORK(&hw->work, nv_hwmon_work);
 }
@@ -676,6 +805,10 @@ void nv_hwmon_start(nv_linux_state_t *nvl)
     hw->stopping = NV_FALSE;
     hw->probe_tries = 0;
     hw->stale = NV_FALSE;
+    /* GSP's timer may have been set anew */
+    hw->cache_valid = NV_FALSE;
+    hw->gsp_offset_valid = NV_FALSE;
+    hw->gsp_ts_ns = NV_FALSE;
 
     if (hw->dev == NULL)
     {

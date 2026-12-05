@@ -4426,10 +4426,14 @@ NV_STATUS NV_API_CALL rm_hwmon_set_polling(
 // memory that GSP writes with a per-field seqlock, so this never touches the
 // GPU. The caller keeps the adapter initialized for the duration.
 //
+// *pPollIntervalMs is the interval GSP polls the page in now, the shortest
+// any RUSD client asked for; 0 if unknown. It may change between calls.
+//
 void NV_API_CALL rm_hwmon_read(
     nvidia_stack_t     *sp,
     nv_state_t         *pNv,
-    nv_hwmon_reading_t *pReadings
+    nv_hwmon_reading_t *pReadings,
+    NvU32              *pPollIntervalMs
 )
 {
     void                *fp;
@@ -4448,10 +4452,15 @@ void NV_API_CALL rm_hwmon_read(
     NV_ENTER_RM_RUNTIME(sp,fp);
 
     portMemSet(pReadings, 0, sizeof(*pReadings) * NV_HWMON_SENSOR_COUNT);
+    *pPollIntervalMs = 0;
 
     pGpu = NV_GET_NV_PRIV_PGPU(pNv);
     if ((pGpu == NULL) || (pGpu->userSharedData.pMapBuffer == NULL))
         goto done;
+
+    // Written under the GPU lock, which this doesn't take; a 32-bit read
+    // sees the old or the new value.
+    *pPollIntervalMs = *(volatile NvU32 *)&pGpu->userSharedData.pollingIntervalMs;
 
     pSharedData = (NV00DE_SHARED_DATA *)pGpu->userSharedData.pMapBuffer;
 
