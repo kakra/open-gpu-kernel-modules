@@ -262,6 +262,7 @@ static const char * const nv_vram_pressure_names[NV_VRAM_PRESSURE_EVENT_COUNT] =
     [NV_VRAM_PRESSURE_DMA_UNMAP_UNREGISTERED] = "dma_unmap_unregistered",
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK]        = "sysmem_block",
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK] = "sysmem_block_fallback",
+    [NV_VRAM_PRESSURE_PAGE_POOL_TRIM]      = "page_pool_trim",
 };
 
 static int
