@@ -1340,10 +1340,289 @@ nv_mem_pool_free_pages
 }
 
 /*
+ * Reserve of free pageblocks for large order-0 allocations.
+ *
+ * The block path only takes pageblocks the buddy allocator has free right
+ * now: it must not reclaim or compact in the allocating thread, often a
+ * game's render thread. When most free memory has gone to the page cache,
+ * there are no free pageblocks and such allocations fall back to single
+ * pages. A worker keeps some pageblocks free in advance instead. It runs
+ * outside the allocating thread and may wait, so it allocates with
+ * __GFP_RETRY_MAYFAIL: synchronous reclaim and compaction, retried a
+ * bounded number of times, then it fails without invoking the OOM killer.
+ * __GFP_NORETRY would not do: since this is a costly order, the page
+ * allocator then skips direct reclaim and compaction altogether and only
+ * wakes kswapd, so the worker could not refill under load. It is started
+ * at load time, after each take from the reserve and after each fallback,
+ * and fills up to the target. After a failed allocation it tries again
+ * later while the reserve is below the target: after 5 seconds, doubled
+ * after each further failure up to 60 seconds. A run that adds a block
+ * starts the backoff over.
+ *
+ * The blocks are held without __GFP_ACCOUNT: a module has no way to charge
+ * pages it already holds to a memory cgroup. A taken block is given back to
+ * the buddy allocator and allocated again right away with the caller's
+ * flags, so it is charged like any other sysmem allocation. The reserve
+ * holds pairs of pageblocks (pageblock_order + 1) for this: that order is
+ * not cached on the per-CPU free lists, so the free puts it straight into
+ * the buddy free lists, where the following allocation finds it. A freed
+ * single pageblock would sit on a per-CPU list, which the watermark check
+ * of the allocation does not see, and the allocation would fail. If
+ * another block or none comes back, the caller falls back as without the
+ * reserve. Allocations with less than two pageblocks left do not use it.
+ *
+ * Only on single-node systems, the reserve does not track nodes. The blocks
+ * count as NR_KERNEL_MISC_RECLAIMABLE like the pages in the page pools. The
+ * shrinker counts blocks, not pages, with DEFAULT_SEEKS: with few objects,
+ * shrink_slab() only scans them at low reclaim priority, so the reserve is
+ * given back under real memory pressure, but not to the routine balancing
+ * of kswapd while the page cache fills memory. It is given back as a whole
+ * before an OOM. The worker refills it only after NV_BLOCK_RESERVE_SHRUNK_MS.
+ */
+#define NV_BLOCK_RESERVE_ORDER (NV_SYSMEM_BLOCK_ORDER + 1)
+#define NV_BLOCK_RESERVE_PAGES (1U << NV_BLOCK_RESERVE_ORDER)
+
+static unsigned int sysmem_block_reserve_mb = 128;
+module_param(sysmem_block_reserve_mb, uint, 0444);
+MODULE_PARM_DESC(sysmem_block_reserve_mb,
+                 "MiB of free pageblocks kept in reserve for large system memory "
+                 "allocations, refilled in the background (0 disables).");
+
+static DEFINE_SPINLOCK(nv_block_reserve_lock);
+static LIST_HEAD(nv_block_reserve_list);        /* blocks linked by page->lru */
+static unsigned long nv_block_reserve_blocks;   /* under nv_block_reserve_lock */
+static unsigned long nv_block_reserve_target;   /* in blocks, 0 if disabled */
+static struct shrinker *nv_block_reserve_shrinker;
+#ifndef NV_SHRINKER_ALLOC_PRESENT
+static struct shrinker nv_block_reserve_shrinker_storage;
+#endif
+
+#define NV_BLOCK_RESERVE_RETRY_MIN_MS  5000
+#define NV_BLOCK_RESERVE_RETRY_MAX_MS  60000
+#define NV_BLOCK_RESERVE_SHRUNK_MS     NV_BLOCK_RESERVE_RETRY_MAX_MS
+
+static unsigned int nv_block_reserve_retry_ms;  /* only used by the worker */
+
+static void nv_block_reserve_refill(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_block_reserve_work, nv_block_reserve_refill);
+
+static void nv_block_reserve_mod_reclaimable(struct page *block, long delta_blocks)
+{
+#if defined(NV_NR_KERNEL_MISC_RECLAIMABLE_PRESENT)
+    mod_node_page_state(page_pgdat(block), NR_KERNEL_MISC_RECLAIMABLE,
+                        delta_blocks << NV_BLOCK_RESERVE_ORDER);
+#endif
+}
+
+// Runs the worker now, also if it waits for a retry
+static void nv_block_reserve_kick(void)
+{
+    if (READ_ONCE(nv_block_reserve_target) != 0)
+        mod_delayed_work(system_unbound_wq, &nv_block_reserve_work, 0);
+}
+
+// Only this worker adds blocks, and a work item never runs concurrently with itself
+static void nv_block_reserve_refill(struct work_struct *work)
+{
+    const gfp_t gfp = GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN | __GFP_NOMEMALLOC;
+    NvBool added = NV_FALSE;
+
+    while (READ_ONCE(nv_block_reserve_blocks) < READ_ONCE(nv_block_reserve_target))
+    {
+        struct page *block = alloc_pages(gfp, NV_BLOCK_RESERVE_ORDER);
+
+        if (block == NULL)
+        {
+            // Teardown clears the target before it cancels the work
+            if (READ_ONCE(nv_block_reserve_target) == 0)
+                return;
+
+            if (added || nv_block_reserve_retry_ms == 0)
+                nv_block_reserve_retry_ms = NV_BLOCK_RESERVE_RETRY_MIN_MS;
+            else
+                nv_block_reserve_retry_ms = min(nv_block_reserve_retry_ms * 2,
+                                                (unsigned int)NV_BLOCK_RESERVE_RETRY_MAX_MS);
+
+            // A kick in the meantime runs the worker earlier
+            queue_delayed_work(system_unbound_wq, &nv_block_reserve_work,
+                               msecs_to_jiffies(nv_block_reserve_retry_ms));
+            return;
+        }
+
+        nv_block_reserve_mod_reclaimable(block, 1);
+
+        spin_lock(&nv_block_reserve_lock);
+        list_add(&block->lru, &nv_block_reserve_list);
+        nv_block_reserve_blocks++;
+        spin_unlock(&nv_block_reserve_lock);
+
+        added = NV_TRUE;
+    }
+
+    nv_block_reserve_retry_ms = 0;
+}
+
+static struct page *nv_block_reserve_pop(void)
+{
+    struct page *block;
+
+    spin_lock(&nv_block_reserve_lock);
+    block = list_first_entry_or_null(&nv_block_reserve_list, struct page, lru);
+    if (block != NULL)
+    {
+        list_del(&block->lru);
+        nv_block_reserve_blocks--;
+    }
+    spin_unlock(&nv_block_reserve_lock);
+
+    if (block != NULL)
+        nv_block_reserve_mod_reclaimable(block, -1);
+
+    return block;
+}
+
+/*
+ * Swap a reserve block for one allocated with gfp, see above. gfp must not
+ * allow direct reclaim. Returns NULL if the reserve is empty or no block
+ * came back.
+ */
+static struct page *nv_block_reserve_take(int nid, gfp_t gfp)
+{
+    struct page *block = nv_block_reserve_pop();
+    struct page *page;
+
+    if (block == NULL)
+        return NULL;
+
+    // Keep the window short in which another CPU could take the block
+    preempt_disable();
+    __free_pages(block, NV_BLOCK_RESERVE_ORDER);
+    page = alloc_pages_node(nid, gfp, NV_BLOCK_RESERVE_ORDER);
+    preempt_enable();
+
+    nv_block_reserve_kick();
+
+    return page;
+}
+
+static unsigned long
+nv_block_reserve_shrinker_count
+(
+    struct shrinker *shrinker,
+    struct shrink_control *sc
+)
+{
+    unsigned long blocks = READ_ONCE(nv_block_reserve_blocks);
+
+#ifdef SHRINK_EMPTY
+    return (blocks == 0) ? SHRINK_EMPTY : blocks;
+#else
+    return blocks;
+#endif
+}
+
+// Counts in blocks. The worker refills only after a delay, a take or a fallback.
+static unsigned long
+nv_block_reserve_shrinker_scan
+(
+    struct shrinker *shrinker,
+    struct shrink_control *sc
+)
+{
+    unsigned long blocks_freed = 0;
+
+    while (blocks_freed < sc->nr_to_scan)
+    {
+        struct page *block = nv_block_reserve_pop();
+
+        if (block == NULL)
+            break;
+
+        __free_pages(block, NV_BLOCK_RESERVE_ORDER);
+        blocks_freed++;
+    }
+
+    if (blocks_freed == 0)
+        return SHRINK_STOP;
+
+    // Does not move a retry that is already queued; teardown unregisters first
+    if (READ_ONCE(nv_block_reserve_target) != 0)
+        queue_delayed_work(system_unbound_wq, &nv_block_reserve_work,
+                           msecs_to_jiffies(NV_BLOCK_RESERVE_SHRUNK_MS));
+
+    return blocks_freed;
+}
+
+static void nv_block_reserve_init(void)
+{
+    unsigned long target =
+        ((unsigned long)sysmem_block_reserve_mb << (20 - PAGE_SHIFT)) >> NV_BLOCK_RESERVE_ORDER;
+    struct shrinker *shrinker;
+
+    if (target == 0 || NV_BLOCK_RESERVE_ORDER > NV_MAX_PAGE_ORDER ||
+        num_online_nodes() > 1)
+        return;
+
+#ifdef NV_SHRINKER_ALLOC_PRESENT
+    shrinker = shrinker_alloc(0, "nv-sysmem-block-reserve");
+    if (shrinker == NULL)
+    {
+        nv_printf(NV_DBG_SETUP, "NVRM: %s: failed allocating shrinker\n", __FUNCTION__);
+        return;
+    }
+#else
+    shrinker = &nv_block_reserve_shrinker_storage;
+#endif
+
+    shrinker->count_objects = nv_block_reserve_shrinker_count;
+    shrinker->scan_objects = nv_block_reserve_shrinker_scan;
+    shrinker->seeks = DEFAULT_SEEKS;
+
+#ifdef NV_SHRINKER_ALLOC_PRESENT
+    shrinker_register(shrinker);
+#else
+    register_shrinker(shrinker
+#ifdef NV_REGISTER_SHRINKER_HAS_FMT_ARG
+        , "nv-sysmem-block-reserve"
+#endif
+    );
+#endif
+
+    nv_block_reserve_shrinker = shrinker;
+    WRITE_ONCE(nv_block_reserve_target, target);
+    nv_block_reserve_kick();
+}
+
+// No allocation can take from the reserve any more
+static void nv_block_reserve_destroy(void)
+{
+    struct page *block;
+
+    // First, so that no scan queues the worker after the cancel below
+    if (nv_block_reserve_shrinker != NULL)
+    {
+#ifdef NV_SHRINKER_ALLOC_PRESENT
+        shrinker_free(nv_block_reserve_shrinker);
+#else
+        unregister_shrinker(nv_block_reserve_shrinker);
+#endif
+        nv_block_reserve_shrinker = NULL;
+    }
+
+    // Stops the worker loop, its retries and new kicks
+    WRITE_ONCE(nv_block_reserve_target, 0);
+    cancel_delayed_work_sync(&nv_block_reserve_work);
+
+    while ((block = nv_block_reserve_pop()) != NULL)
+        __free_pages(block, NV_BLOCK_RESERVE_ORDER);
+}
+
+/*
  * /proc/driver/nvidia/sysmem: the header gives the OS pages allocated by the
- * driver right now per caching type and the cap the uncached pools share,
- * then one line per page pool with the OS pages it holds. Read without the
- * pool locks, so a value may lag one update behind.
+ * driver right now per caching type, the cap the uncached pools share and
+ * the OS pages in the pageblock reserve with its target, then one line per
+ * page pool with the OS pages it holds. Read without the pool locks, so a
+ * value may lag one update behind.
  */
 void nv_show_sysmem(struct seq_file *s)
 {
@@ -1355,11 +1634,14 @@ void nv_show_sysmem(struct seq_file *s)
     mutex_lock(&nv_page_pools_lock);
 
     seq_printf(s, "# pool node order pages uncached_limit_pages=%lu "
-               "used_cached_pages=%ld used_wc_pages=%ld used_uc_pages=%ld\n",
+               "used_cached_pages=%ld used_wc_pages=%ld used_uc_pages=%ld "
+               "reserve_pages=%lu reserve_target_pages=%lu\n",
                NV_UNCACHED_POOL_SUPPORTED ? limit_pages : 0UL,
                atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_CACHED]),
                atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_WC]),
-               atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_UC]));
+               atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_UC]),
+               READ_ONCE(nv_block_reserve_blocks) << NV_BLOCK_RESERVE_ORDER,
+               READ_ONCE(nv_block_reserve_target) << NV_BLOCK_RESERVE_ORDER);
 
     for_each_node_state(node_id, N_MEMORY)
     {
@@ -1413,8 +1695,12 @@ int nv_init_page_pools(void)
     }
 
 done:
+    // Independent of the pools, an allocation can use it without them
     if (rc == 0)
+    {
+        nv_block_reserve_init();
         WRITE_ONCE(nv_mem_pool_trim_enabled, NV_TRUE);
+    }
 
     mutex_unlock(&nv_page_pools_lock);
     return rc;
@@ -1426,6 +1712,8 @@ void nv_destroy_page_pools(void)
     unsigned int order;
 
     mutex_lock(&nv_page_pools_lock);
+
+    nv_block_reserve_destroy();
 
     // No new arming, then wait for a running trim
     WRITE_ONCE(nv_mem_pool_trim_enabled, NV_FALSE);
@@ -1720,7 +2008,8 @@ static NvBool nv_sysmem_blocks_usable(nv_alloc_t *at, unsigned int gfp_mask)
 /*
  * Fill page_table[first..] with order-0 pages split from free pageblocks.
  * Only takes blocks the buddy allocator has free right now: no direct reclaim
- * or compaction, kswapd is woken instead. Returns the number of pages set.
+ * or compaction, kswapd is woken instead. When there are none, takes pairs of
+ * pageblocks from the reserve. Returns the number of pages set.
  */
 static unsigned int nv_alloc_sysmem_blocks(
     nv_alloc_t *at,
@@ -1731,29 +2020,54 @@ static unsigned int nv_alloc_sysmem_blocks(
     gfp_t block_gfp = (gfp_mask & ~(__GFP_DIRECT_RECLAIM | __GFP_RETRY_MAYFAIL)) |
                       __GFP_NORETRY | __GFP_NOWARN;
     int nid = at->flags.node ? at->node_id : numa_mem_id();
+    NvBool buddy_empty = NV_FALSE;
+    unsigned int reserve_pages = 0;
     unsigned int i = first;
 
     while (at->num_pages - i >= NV_SYSMEM_BLOCK_PAGES)
     {
-        struct page *page = alloc_pages_node(nid, block_gfp, NV_SYSMEM_BLOCK_ORDER);
+        unsigned int order = NV_SYSMEM_BLOCK_ORDER;
+        struct page *page = NULL;
         unsigned int j;
+
+        if (!buddy_empty)
+        {
+            page = alloc_pages_node(nid, block_gfp, order);
+            buddy_empty = (page == NULL);
+        }
+
+        if (page == NULL && at->num_pages - i >= NV_BLOCK_RESERVE_PAGES)
+        {
+            order = NV_BLOCK_RESERVE_ORDER;
+            page = nv_block_reserve_take(nid, block_gfp);
+            if (page != NULL)
+                reserve_pages += 1U << order;
+        }
 
         if (page == NULL)
             break;
 
-        split_page(page, NV_SYSMEM_BLOCK_ORDER);
+        split_page(page, order);
 
-        for (j = 0; j < NV_SYSMEM_BLOCK_PAGES; j++, i++)
+        for (j = 0; j < (1U << order); j++, i++)
             nv_alloc_set_page(at, i, (unsigned long)page_address(page + j));
     }
+
+    // Included in NV_VRAM_PRESSURE_SYSMEM_BLOCK below
+    if (reserve_pages != 0)
+        os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE,
+                               (NvU64)reserve_pages * PAGE_SIZE);
 
     if (i != first)
         os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK,
                                (NvU64)(i - first) * PAGE_SIZE);
 
     if (at->num_pages - i >= NV_SYSMEM_BLOCK_PAGES)
+    {
         os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK,
                                (NvU64)(at->num_pages - i) * PAGE_SIZE);
+        nv_block_reserve_kick();
+    }
 
     return i - first;
 }
