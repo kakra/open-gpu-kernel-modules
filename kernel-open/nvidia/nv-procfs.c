@@ -260,6 +260,8 @@ static const char * const nv_vram_pressure_names[NV_VRAM_PRESSURE_EVENT_COUNT] =
     [NV_VRAM_PRESSURE_GEM_ALLOC_FAIL]      = "gem_alloc_fail",
     [NV_VRAM_PRESSURE_GEM_BACKOFF]         = "gem_backoff",
     [NV_VRAM_PRESSURE_DMA_UNMAP_UNREGISTERED] = "dma_unmap_unregistered",
+    [NV_VRAM_PRESSURE_SYSMEM_BLOCK]        = "sysmem_block",
+    [NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK] = "sysmem_block_fallback",
 };
 
 static int

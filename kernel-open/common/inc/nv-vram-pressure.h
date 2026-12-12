@@ -58,6 +58,10 @@ typedef enum
     NV_VRAM_PRESSURE_GEM_BACKOFF,
     /* RM: an unmap found no DMA mapping in its range and was ignored. */
     NV_VRAM_PRESSURE_DMA_UNMAP_UNREGISTERED,
+    /* kernel: order-0 system memory taken as whole pageblocks. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK,
+    /* kernel: order-0 system memory left to single pages for lack of free pageblocks. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 

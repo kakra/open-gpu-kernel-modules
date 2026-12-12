@@ -48,6 +48,15 @@ MODULE_PARM_DESC(uncached_pool_max_mb,
 
 static atomic_long_t nv_uncached_pool_pages = ATOMIC_LONG_INIT(0);
 
+/*
+ * Large order-0 allocations take whole pageblocks first and split them into
+ * order-0 pages. The pages stay together for their lifetime and merge back
+ * into a free pageblock when the allocation is freed, instead of pinning
+ * single unmovable pages into many movable pageblocks.
+ */
+#define NV_SYSMEM_BLOCK_ORDER pageblock_order
+#define NV_SYSMEM_BLOCK_PAGES (1U << NV_SYSMEM_BLOCK_ORDER)
+
 static inline void nv_set_contig_memory_type(
     nvidia_pte_t *page_ptr,
     NvU32 num_pages,
@@ -1180,7 +1189,7 @@ nv_free_system_pages
 
         page_pool = nv_mem_pool_get(likely_node_id, at->order);
 
-        if (nv_uncached_pool_usable(at))
+        if (nv_uncached_pool_usable(at) && !at->flags.blocks)
             uncached_pool = nv_mem_pool_get_uncached(likely_node_id, at->order);
     }
 
@@ -1237,6 +1246,55 @@ nv_free_system_pages
             "NVRM: VM: %s: %u/%u order0 pages\n", __FUNCTION__, i * os_pages_in_page, at->num_pages);
 }
 
+static NvBool nv_sysmem_blocks_usable(nv_alloc_t *at, unsigned int gfp_mask)
+{
+    return at->order == 0 &&
+           !at->flags.contig &&
+           !at->flags.unencrypted &&
+           !(gfp_mask & NV_GFP_DMA32);
+}
+
+/*
+ * Fill page_table[first..] with order-0 pages split from free pageblocks.
+ * Only takes blocks the buddy allocator has free right now: no direct reclaim
+ * or compaction, kswapd is woken instead. Returns the number of pages set.
+ */
+static unsigned int nv_alloc_sysmem_blocks(
+    nv_alloc_t *at,
+    unsigned int gfp_mask,
+    unsigned int first
+)
+{
+    gfp_t block_gfp = (gfp_mask & ~(__GFP_DIRECT_RECLAIM | __GFP_RETRY_MAYFAIL)) |
+                      __GFP_NORETRY | __GFP_NOWARN;
+    int nid = at->flags.node ? at->node_id : numa_mem_id();
+    unsigned int i = first;
+
+    while (at->num_pages - i >= NV_SYSMEM_BLOCK_PAGES)
+    {
+        struct page *page = alloc_pages_node(nid, block_gfp, NV_SYSMEM_BLOCK_ORDER);
+        unsigned int j;
+
+        if (page == NULL)
+            break;
+
+        split_page(page, NV_SYSMEM_BLOCK_ORDER);
+
+        for (j = 0; j < NV_SYSMEM_BLOCK_PAGES; j++, i++)
+            nv_alloc_set_page(at, i, (unsigned long)page_address(page + j));
+    }
+
+    if (i != first)
+        os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK,
+                               (NvU64)(i - first) * PAGE_SIZE);
+
+    if (at->num_pages - i >= NV_SYSMEM_BLOCK_PAGES)
+        os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK,
+                               (NvU64)(at->num_pages - i) * PAGE_SIZE);
+
+    return i - first;
+}
+
 NV_STATUS
 nv_alloc_system_pages
 (
@@ -1282,7 +1340,25 @@ nv_alloc_system_pages
                                                             num_pages - num_pool_allocated_pages);
     }
 
-    for (i = num_pool_allocated_pages; i < num_pages; i++)
+    i = num_pool_allocated_pages;
+
+    if (nv_sysmem_blocks_usable(at, gfp_mask))
+    {
+        unsigned int num_block_pages = nv_alloc_sysmem_blocks(at, gfp_mask, i);
+
+        //
+        // Keep the blocks together on free: the pools would hand their
+        // pages out one by one to unrelated allocations.
+        //
+        if (num_block_pages != 0)
+        {
+            at->flags.blocks = NV_TRUE;
+            at->flags.pool = NV_FALSE;
+        }
+        i += num_block_pages;
+    }
+
+    for (; i < num_pages; i++)
     {
         unsigned long virt_addr = 0;
 
