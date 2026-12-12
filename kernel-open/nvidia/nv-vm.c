@@ -510,6 +510,28 @@ typedef struct nv_page_pool_t
 nv_page_pool_t *sysmem_page_pools[MAX_NUMNODES][NV_MAX_PAGE_ORDER + 1];
 nv_page_pool_t *uncached_page_pools[MAX_NUMNODES][NV_MAX_PAGE_ORDER + 1];
 
+/*
+ * Serializes nv_show_page_pools() against creating and destroying the pools:
+ * the procfs file exists before the pools are created and after they are
+ * destroyed. The allocation paths do not need it, they cannot run then.
+ */
+static DEFINE_MUTEX(nv_page_pools_lock);
+
+/*
+ * OS pages allocated through nv_alloc_system_pages() and not freed yet, by
+ * their caching type, for /proc/driver/nvidia/sysmem. Pages held by the
+ * page pools are not in use and not counted here.
+ */
+typedef enum
+{
+    NV_SYSMEM_CACHED,
+    NV_SYSMEM_WC,
+    NV_SYSMEM_UC,
+    NV_SYSMEM_KINDS
+} nv_sysmem_kind_t;
+
+static atomic_long_t nv_sysmem_used_pages[NV_SYSMEM_KINDS];
+
 #ifdef NV_SHRINKER_ALLOC_PRESENT
 static nv_page_pool_t *nv_mem_pool_get_from_shrinker(struct shrinker *shrinker)
 {
@@ -1064,10 +1086,55 @@ nv_mem_pool_free_pages
     return NV_OK;
 }
 
+/*
+ * /proc/driver/nvidia/sysmem: the header gives the OS pages allocated by the
+ * driver right now per caching type and the cap the uncached pools share,
+ * then one line per page pool with the OS pages it holds. Read without the
+ * pool locks, so a value may lag one update behind.
+ */
+void nv_show_sysmem(struct seq_file *s)
+{
+    unsigned long limit_pages =
+        (unsigned long)READ_ONCE(uncached_pool_max_mb) << (20 - PAGE_SHIFT);
+    int node_id;
+    unsigned int order;
+
+    mutex_lock(&nv_page_pools_lock);
+
+    seq_printf(s, "# pool node order pages uncached_limit_pages=%lu "
+               "used_cached_pages=%ld used_wc_pages=%ld used_uc_pages=%ld\n",
+               NV_UNCACHED_POOL_SUPPORTED ? limit_pages : 0UL,
+               atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_CACHED]),
+               atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_WC]),
+               atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_UC]));
+
+    for_each_node_state(node_id, N_MEMORY)
+    {
+        for (order = 0; order <= NV_MAX_PAGE_ORDER; order++)
+        {
+            nv_page_pool_t *cached = sysmem_page_pools[node_id][order];
+            nv_page_pool_t *uncached = uncached_page_pools[node_id][order];
+
+            if (cached != NULL)
+                seq_printf(s, "cached %d %u %lu\n", node_id, order,
+                           READ_ONCE(cached->pages_owned) << order);
+
+            if (uncached != NULL)
+                seq_printf(s, "uncached %d %u %lu\n", node_id, order,
+                           READ_ONCE(uncached->pages_owned) << order);
+        }
+    }
+
+    mutex_unlock(&nv_page_pools_lock);
+}
+
 int nv_init_page_pools(void)
 {
     int node_id;
     unsigned int order;
+    int rc = 0;
+
+    mutex_lock(&nv_page_pools_lock);
 
     for_each_node_state(node_id, N_MEMORY)
     {
@@ -1082,7 +1149,8 @@ int nv_init_page_pools(void)
 
             if (sysmem_page_pools[node_id][order] == NULL)
             {
-                return -ENOMEM;
+                rc = -ENOMEM;
+                goto done;
             }
 
             // Optional, uncached allocations convert pages without it
@@ -1091,13 +1159,17 @@ int nv_init_page_pools(void)
         }
     }
 
-    return 0;
+done:
+    mutex_unlock(&nv_page_pools_lock);
+    return rc;
 }
 
 void nv_destroy_page_pools(void)
 {
     int node_id;
     unsigned int order;
+
+    mutex_lock(&nv_page_pools_lock);
 
     for_each_node_state(node_id, N_MEMORY)
     {
@@ -1107,8 +1179,12 @@ void nv_destroy_page_pools(void)
                 nv_mem_pool_destroy(sysmem_page_pools[node_id][order]);
             if (uncached_page_pools[node_id][order])
                 nv_mem_pool_destroy(uncached_page_pools[node_id][order]);
+            sysmem_page_pools[node_id][order] = NULL;
+            uncached_page_pools[node_id][order] = NULL;
         }
     }
+
+    mutex_unlock(&nv_page_pools_lock);
 }
 
 static nv_page_pool_t *nv_mem_pool_get(int node_id, unsigned int order)
@@ -1297,6 +1373,13 @@ nv_free_system_pages
     unsigned int os_pages_in_page = 1 << at->order;
     unsigned int num_pages = NV_CEIL(at->num_pages, os_pages_in_page);
     unsigned int i;
+
+    // Not counted if called from the failure path of the allocation
+    if (at->sysmem_kind != 0)
+    {
+        atomic_long_sub(at->num_pages, &nv_sysmem_used_pages[at->sysmem_kind - 1]);
+        at->sysmem_kind = 0;
+    }
 
     if (at->page_table[0].virt_addr != 0)
     {
@@ -1520,6 +1603,20 @@ nv_alloc_system_pages
 
         nv_set_memory_type(at, first, at->num_pages - first, NV_FALSE);
     }
+
+    switch (at->cache_type)
+    {
+        case NV_MEMORY_CACHED:
+            at->sysmem_kind = 1 + NV_SYSMEM_CACHED;
+            break;
+        case NV_MEMORY_WRITECOMBINED:
+            at->sysmem_kind = 1 + NV_SYSMEM_WC;
+            break;
+        default:
+            at->sysmem_kind = 1 + NV_SYSMEM_UC;
+            break;
+    }
+    atomic_long_add(at->num_pages, &nv_sysmem_used_pages[at->sysmem_kind - 1]);
 
     return NV_OK;
 

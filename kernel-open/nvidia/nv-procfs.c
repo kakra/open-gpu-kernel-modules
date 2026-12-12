@@ -288,6 +288,18 @@ nv_procfs_read_vram_pressure(
 
 NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
 
+static int
+nv_procfs_read_sysmem(
+    struct seq_file *s,
+    void *v
+)
+{
+    nv_show_sysmem(s);
+    return 0;
+}
+
+NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(sysmem);
+
 /*
  * Diagnostic: how often fixes of the ogkm series took the path that the
  * unpatched driver got wrong (nv-fix-hits.h). Same format as vram_pressure.
@@ -1509,6 +1521,10 @@ int nv_procfs_init(void)
         goto failed;
 
     entry = NV_CREATE_PROC_FILE("vram_pressure", proc_nvidia, vram_pressure, NULL);
+    if (!entry)
+        goto failed;
+
+    entry = NV_CREATE_PROC_FILE("sysmem", proc_nvidia, sysmem, NULL);
     if (!entry)
         goto failed;
 
