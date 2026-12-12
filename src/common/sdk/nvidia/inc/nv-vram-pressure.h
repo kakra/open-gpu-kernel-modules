@@ -62,6 +62,8 @@ typedef enum
     NV_VRAM_PRESSURE_SYSMEM_BLOCK,
     /* kernel: order-0 system memory left to single pages for lack of free pageblocks. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK,
+    /* kernel: order-0 system memory taken from the reserve of free pageblocks. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE,
     /* kernel: idle page pools given back to the buddy allocator. */
     NV_VRAM_PRESSURE_PAGE_POOL_TRIM,
     NV_VRAM_PRESSURE_EVENT_COUNT
