@@ -1327,6 +1327,36 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_VFIO_PCI_CORE_PRESENT" "" "generic"
         ;;
 
+        cma_default_area)
+            #
+            # Determine if a module can allocate from the default CMA area:
+            # needs CONFIG_CMA and CONFIG_DMA_CMA for the exported
+            # cma_alloc(), cma_release() and dev_get_cma_area(). The bool
+            # no_warn argument of cma_alloc() replaced a gfp_t in commit
+            # 6518202970c1 ("mm/cma: remove unsupported gfp_mask parameter
+            # from cma_alloc()") in v4.19, and dev_get_cma_area() moved to
+            # linux/dma-map-ops.h in commit 0a0f0d8be76d ("dma-mapping:
+            # split <linux/dma-mapping.h>") in v5.10.
+            #
+            CODE="
+            #if defined(NV_LINUX_DMA_MAP_OPS_H_PRESENT)
+            #include <linux/dma-map-ops.h>
+            #endif
+            #include <linux/cma.h>
+
+            #if !defined(CONFIG_CMA) || !defined(CONFIG_DMA_CMA)
+            #error CMA not enabled
+            #endif
+            void conftest_cma_default_area(void) {
+                struct page *(*alloc)(struct cma *, unsigned long, unsigned int, bool) = cma_alloc;
+                bool (*release)(struct cma *, const struct page *, unsigned long) = cma_release;
+                struct cma *(*area)(struct device *) = dev_get_cma_area;
+                (void)alloc; (void)release; (void)area;
+            }"
+
+            compile_check_conftest "$CODE" "NV_CMA_DEFAULT_AREA_PRESENT" "" "generic"
+        ;;
+
         vfio_alloc_device)
             #
             # Determine if vfio_alloc_device() function is present or not.
