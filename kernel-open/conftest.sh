@@ -1357,6 +1357,26 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_CMA_DEFAULT_AREA_PRESENT" "" "generic"
         ;;
 
+        zone_cma_pages)
+            #
+            # Determine if the CMA pages of a zone can be counted: needs
+            # CONFIG_CMA and zone_cma_pages(), added by commit 3c381db1fac8
+            # ("mm/page_alloc: count CMA pages per zone and print them in
+            # /proc/zoneinfo") in v5.12.
+            #
+            CODE="
+            #include <linux/mmzone.h>
+
+            #if !defined(CONFIG_CMA)
+            #error CMA not enabled
+            #endif
+            unsigned long conftest_zone_cma_pages(struct zone *zone) {
+                return zone_cma_pages(zone);
+            }"
+
+            compile_check_conftest "$CODE" "NV_ZONE_CMA_PAGES_PRESENT" "" "generic"
+        ;;
+
         vfio_alloc_device)
             #
             # Determine if vfio_alloc_device() function is present or not.
