@@ -295,6 +295,7 @@ NV_CONFTEST_GENERIC_COMPILE_TESTS += vm_fault_t
 NV_CONFTEST_GENERIC_COMPILE_TESTS += pci_class_multimedia_hd_audio
 NV_CONFTEST_GENERIC_COMPILE_TESTS += vfio_pci_core_available
 NV_CONFTEST_GENERIC_COMPILE_TESTS += cma_default_area
+NV_CONFTEST_GENERIC_COMPILE_TESTS += zone_cma_pages
 NV_CONFTEST_GENERIC_COMPILE_TESTS += cmd_uphy_display_port_init
 NV_CONFTEST_GENERIC_COMPILE_TESTS += cmd_uphy_display_port_off
 NV_CONFTEST_GENERIC_COMPILE_TESTS += memory_failure_mf_sw_simulated_defined
