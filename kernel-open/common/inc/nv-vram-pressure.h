@@ -66,6 +66,8 @@ typedef enum
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE,
     /* kernel: idle page pools given back to the buddy allocator. */
     NV_VRAM_PRESSURE_PAGE_POOL_TRIM,
+    /* kernel: order-0 system memory taken from reserve blocks that came from CMA. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_CMA,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 

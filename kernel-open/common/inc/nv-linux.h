@@ -992,6 +992,7 @@ typedef struct nv_alloc_s {
         NvBool pool        : 1;
         NvBool fail_fast   : 1;
         NvBool blocks      : 1;
+        NvBool cma         : 1;
     } flags;
     unsigned int   cache_type;
     NvU8           sysmem_kind;         /* 1 + nv_sysmem_kind_t while counted in /proc/driver/nvidia/sysmem, else 0 */
