@@ -60,7 +60,7 @@ typedef enum
     NV_VRAM_PRESSURE_DMA_UNMAP_UNREGISTERED,
     /* kernel: order-0 system memory taken as whole pageblocks. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK,
-    /* kernel: order-0 system memory left to single pages for lack of free pageblocks. */
+    /* kernel: order-0 system memory left to single pages for lack of free pageblocks, rests of two pageblocks or more. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_FALLBACK,
     /* kernel: order-0 system memory taken from the reserve of free pageblocks. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE,
@@ -68,6 +68,8 @@ typedef enum
     NV_VRAM_PRESSURE_PAGE_POOL_TRIM,
     /* kernel: order-0 system memory taken from reserve blocks that came from CMA. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_CMA,
+    /* kernel: a rest of one to two pageblocks left to single pages, no buddy pair in the reserve. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_TAIL,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 
