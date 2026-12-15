@@ -70,6 +70,12 @@ typedef enum
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_CMA,
     /* kernel: a rest of one to two pageblocks left to single pages, no buddy pair in the reserve. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_TAIL,
+    /* kernel: order-0 system memory of less than a pageblock taken from the small-page arena. */
+    NV_VRAM_PRESSURE_SYSMEM_ARENA,
+    /* kernel: a pageblock added to the small-page arena. */
+    NV_VRAM_PRESSURE_SYSMEM_ARENA_BLOCK,
+    /* kernel: order-0 system memory of less than a pageblock left to single pages, the arena was full or got no pageblock. */
+    NV_VRAM_PRESSURE_SYSMEM_ARENA_FALLBACK,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 

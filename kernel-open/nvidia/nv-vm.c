@@ -782,7 +782,8 @@ nv_mem_pool_shrinker_scan
  * holds more than NV_MEM_POOL_TRIM_FLOOR_MB. A pool that saw no take and no
  * put for NV_MEM_POOL_TRIM_IDLE gives back a quarter of what it holds above
  * that floor each time, at least NV_MEM_POOL_TRIM_MIN_MB. The same work
- * shrinks a grown pageblock reserve back, see nv_block_reserve_idle_shrink().
+ * shrinks a grown pageblock reserve back, see nv_block_reserve_idle_shrink(),
+ * and gives idle empty blocks of the arena back, see nv_arena_idle_trim().
  *
  * The pages alone or nearly alone in their pageblock go first: what stays
  * in the pool then pins as few pageblocks as possible, and the pageblocks
@@ -801,6 +802,7 @@ nv_mem_pool_shrinker_scan
 static void nv_mem_pool_trim(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_mem_pool_trim_work, nv_mem_pool_trim);
 static NvBool nv_block_reserve_idle_shrink(void);
+static NvBool nv_arena_idle_trim(void);
 
 // Changed under nv_page_pools_lock, the work does not take it
 static NvBool nv_mem_pool_trim_enabled;
@@ -1010,6 +1012,9 @@ static void nv_mem_pool_trim(struct work_struct *work)
     }
 
     if (nv_block_reserve_idle_shrink())
+        rearm = NV_TRUE;
+
+    if (nv_arena_idle_trim())
         rearm = NV_TRUE;
 
     if (rearm && READ_ONCE(nv_mem_pool_trim_enabled))
@@ -2106,12 +2111,639 @@ static void nv_block_reserve_destroy(void)
 }
 
 /*
+ * Arena of pageblocks for small order-0 allocations.
+ *
+ * An order-0 allocation of less than a pageblock, or the rest of a larger
+ * one after its whole pageblocks, used to take its pages one by one from
+ * the buddy allocator: unmovable pages scattered over many movable
+ * pageblocks, which compaction can then no longer free. Such pages come
+ * from an arena of whole pageblocks held by the driver instead.
+ *
+ * A block is a free pageblock taken like the block path takes one (no
+ * direct reclaim or compaction), else one pageblock of a buddy pair of the
+ * reserve, split into order-0 pages that each keep their own reference.
+ * Each block tracks its free pages in a bitmap. An allocation takes from
+ * the block with the fewest free pages first, so that the others run
+ * empty. A freed page goes back to its block, found by its PFN in
+ * nv_arena_xa, and is cleared when it is handed out again. When no block
+ * has a free page, a new one is added, up to sysmem_arena_mb. Beyond that,
+ * or without a free pageblock, the allocation falls back to single pages as
+ * before.
+ *
+ * Each block has one caching type, write-back or uncached (UC-), set once
+ * for the whole block with a range call, which keeps the 2 MiB page of the
+ * direct map intact, see nv_set_block_memory_type(). Uncached and
+ * write-combined allocations share the uncached blocks: both are UC- in
+ * the kernel mapping, as in the uncached pools. Without set_memory_uc() or
+ * set_pages_uc(), uncached allocations do not use the arena.
+ *
+ * The blocks are allocated without __GFP_ACCOUNT: the pages of one block go
+ * to many processes, and a module cannot charge pages it already holds to a
+ * memory cgroup one by one (the memcg charge functions are not exported).
+ * sysmem_arena_mb bounds this memory instead. Only on single-node systems,
+ * the arena does not track nodes.
+ *
+ * A page that comes back while someone else still holds a reference to it
+ * cannot be handed out again: it is set write-back if needed and put, its
+ * other holder frees it. Its slot in the block stays lost.
+ *
+ * Empty blocks stay for the next allocations. The trim work of the page
+ * pools gives them back once a type saw no take and no free for
+ * NV_ARENA_IDLE, all but NV_ARENA_KEEP of each type. A shrinker gives back
+ * any empty block under memory pressure; it counts blocks, with
+ * DEFAULT_SEEKS like the reserve. The free pages of empty blocks count as
+ * NR_KERNEL_MISC_RECLAIMABLE, a block with pages out cannot be given back.
+ */
+static unsigned int sysmem_arena_mb = 256;
+module_param(sysmem_arena_mb, uint, 0444);
+MODULE_PARM_DESC(sysmem_arena_mb,
+                 "MiB of pageblocks held to serve order-0 system memory allocations "
+                 "of less than a pageblock, so that their pages do not scatter over "
+                 "memory. Not charged to a memory cgroup (0 disables).");
+
+typedef struct
+{
+    struct list_head list_node;
+    struct page *page;          /* first page of the block */
+    unsigned int free;          /* pages set in the free map */
+    unsigned int lost;          /* pages put while still referenced elsewhere */
+    NvBool uncached;
+    unsigned long maps[];       /* free map, then dirty map (freed, not cleared yet) */
+} nv_arena_block_t;
+
+#define NV_ARENA_MAP_LONGS      BITS_TO_LONGS(NV_SYSMEM_BLOCK_PAGES)
+#define NV_ARENA_FREE_MAP(b)    ((b)->maps)
+#define NV_ARENA_DIRTY_MAP(b)   ((b)->maps + NV_ARENA_MAP_LONGS)
+
+static DEFINE_SPINLOCK(nv_arena_lock);
+static struct list_head nv_arena_lists[2] =     /* by uncached */
+{
+    LIST_HEAD_INIT(nv_arena_lists[0]),
+    LIST_HEAD_INIT(nv_arena_lists[1]),
+};
+static unsigned long nv_arena_blocks[2];        /* in the lists, by uncached */
+static unsigned long nv_arena_reserved;         /* in the lists or being added */
+static unsigned long nv_arena_used;             /* pages handed out, not the lost ones */
+static unsigned long nv_arena_limit;            /* in blocks, 0 if disabled */
+static unsigned long nv_arena_empty[2];         /* blocks without pages out, by uncached */
+static unsigned long nv_arena_last_demand[2];   /* jiffies of the last take or free, by uncached */
+static struct shrinker *nv_arena_shrinker;
+#ifndef NV_SHRINKER_ALLOC_PRESENT
+static struct shrinker nv_arena_shrinker_storage;
+#endif
+
+#define NV_ARENA_IDLE   (60 * HZ)
+#define NV_ARENA_KEEP   1
+
+/* Blocks by PFN >> NV_SYSMEM_BLOCK_ORDER, looked up without nv_arena_lock on free */
+static DEFINE_XARRAY(nv_arena_xa);
+
+static nv_arena_block_t *nv_arena_block_of(struct page *page)
+{
+    return xa_load(&nv_arena_xa, page_to_pfn(page) >> NV_SYSMEM_BLOCK_ORDER);
+}
+
+static NvBool nv_arena_block_empty(nv_arena_block_t *block)
+{
+    return block->free + block->lost == NV_SYSMEM_BLOCK_PAGES;
+}
+
+// Under nv_arena_lock: an empty block became one with pages out (delta -1) or the reverse
+static void nv_arena_mod_empty(nv_arena_block_t *block, int delta)
+{
+    nv_arena_empty[block->uncached] += delta;
+#if defined(NV_NR_KERNEL_MISC_RECLAIMABLE_PRESENT)
+    mod_node_page_state(page_pgdat(block->page), NR_KERNEL_MISC_RECLAIMABLE,
+                        delta * (long)block->free);
+#endif
+}
+
+// Under nv_arena_lock: the block with the fewest free pages that has any
+static nv_arena_block_t *nv_arena_pick(NvBool uncached)
+{
+    nv_arena_block_t *block, *best = NULL;
+
+    list_for_each_entry(block, &nv_arena_lists[uncached], list_node)
+    {
+        if (block->free != 0 && (best == NULL || block->free < best->free))
+            best = block;
+    }
+
+    return best;
+}
+
+/*
+ * Take up to max pages, max <= BITS_PER_LONG, into page_table[first..] of
+ * at. Sets bit k of *dirty if page first + k must be cleared.
+ */
+static unsigned int nv_arena_take(
+    nv_alloc_t *at,
+    unsigned int first,
+    unsigned int max,
+    NvBool uncached,
+    unsigned long *dirty
+)
+{
+    unsigned long flags;
+    unsigned int n = 0;
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    while (n < max)
+    {
+        nv_arena_block_t *block = nv_arena_pick(uncached);
+
+        if (block == NULL)
+            break;
+
+        if (nv_arena_block_empty(block))
+            nv_arena_mod_empty(block, -1);
+
+        while (n < max && block->free != 0)
+        {
+            unsigned int k = find_first_bit(NV_ARENA_FREE_MAP(block), NV_SYSMEM_BLOCK_PAGES);
+
+            __clear_bit(k, NV_ARENA_FREE_MAP(block));
+            if (__test_and_clear_bit(k, NV_ARENA_DIRTY_MAP(block)))
+                *dirty |= 1UL << n;
+            block->free--;
+
+            nv_alloc_set_page(at, first + n, (unsigned long)page_address(block->page + k));
+            n++;
+        }
+    }
+    nv_arena_used += n;
+    WRITE_ONCE(nv_arena_last_demand[uncached], jiffies);
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+
+    return n;
+}
+
+// Clear the pages first + k of at for each bit k set in dirty
+static void nv_arena_clear_pages(
+    nv_alloc_t *at,
+    unsigned int first,
+    unsigned long dirty,
+    NvBool uncached
+)
+{
+    struct page *pages[BITS_PER_LONG];
+    unsigned int num_pages = 0;
+    void *ptr = NULL;
+    unsigned int k;
+
+    if (!uncached)
+    {
+        for_each_set_bit(k, &dirty, BITS_PER_LONG)
+            clear_page((void *)at->page_table[first + k].virt_addr);
+        return;
+    }
+
+    // Through a write-combined mapping, the kernel mapping is uncached
+    for_each_set_bit(k, &dirty, BITS_PER_LONG)
+        pages[num_pages++] = NV_GET_PAGE_STRUCT(at->page_table[first + k].phys_addr);
+
+    ptr = vmap(pages, num_pages, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+    if (ptr != NULL)
+    {
+        memset(ptr, 0, (size_t)num_pages * PAGE_SIZE);
+        wmb();
+        vunmap(ptr);
+        return;
+    }
+
+    for_each_set_bit(k, &dirty, BITS_PER_LONG)
+        memset((void *)at->page_table[first + k].virt_addr, 0, PAGE_SIZE);
+}
+
+// Count a block that is about to be added against the limit
+static NvBool nv_arena_grow_begin(void)
+{
+    unsigned long flags;
+    NvBool ok;
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    ok = nv_arena_reserved < nv_arena_limit;
+    if (ok)
+        nv_arena_reserved++;
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+
+    return ok;
+}
+
+static void nv_arena_grow_abort(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    nv_arena_reserved--;
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+}
+
+/*
+ * Add a block of the given caching type, after nv_arena_grow_begin(). gfp
+ * must not allow direct reclaim and must not have __GFP_ACCOUNT, see above.
+ * The block's bitmap and the xarray node do not reclaim either: when memory
+ * is that short, the caller falls back to single pages, which reclaim.
+ */
+static NvBool nv_arena_add_block(int nid, gfp_t gfp, NvBool uncached)
+{
+    nv_arena_block_t *block;
+    struct page *page;
+    unsigned long flags;
+    unsigned long index;
+
+    block = kzalloc(sizeof(*block) + 2 * NV_ARENA_MAP_LONGS * sizeof(unsigned long),
+                    GFP_NOWAIT | __GFP_NOWARN);
+    if (block == NULL)
+        return NV_FALSE;
+
+    page = alloc_pages_node(nid, gfp, NV_SYSMEM_BLOCK_ORDER);
+    if (page == NULL)
+        page = nv_block_reserve_take_tail(nid, gfp);
+    if (page == NULL)
+        goto free_block;
+
+    split_page(page, NV_SYSMEM_BLOCK_ORDER);
+
+    index = page_to_pfn(page) >> NV_SYSMEM_BLOCK_ORDER;
+    if (xa_err(xa_store(&nv_arena_xa, index, block, GFP_NOWAIT | __GFP_NOWARN)) != 0)
+        goto free_pages;
+
+    if (uncached &&
+        nv_set_page_range_memory_type(page, NV_SYSMEM_BLOCK_PAGES, NV_FALSE) != 0)
+    {
+        // Undoes what may have changed before the failure
+        nv_set_page_range_memory_type(page, NV_SYSMEM_BLOCK_PAGES, NV_TRUE);
+        xa_erase(&nv_arena_xa, index);
+        goto free_pages;
+    }
+
+    block->page = page;
+    block->uncached = uncached;
+    block->free = NV_SYSMEM_BLOCK_PAGES;
+    bitmap_fill(NV_ARENA_FREE_MAP(block), NV_SYSMEM_BLOCK_PAGES);
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    list_add(&block->list_node, &nv_arena_lists[uncached]);
+    nv_arena_blocks[uncached]++;
+    nv_arena_mod_empty(block, 1);
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+
+    os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_ARENA_BLOCK,
+                           (NvU64)NV_SYSMEM_BLOCK_PAGES * PAGE_SIZE);
+
+    return NV_TRUE;
+
+free_pages:
+    {
+        unsigned int k;
+
+        for (k = 0; k < NV_SYSMEM_BLOCK_PAGES; k++)
+            __free_page(page + k);
+    }
+free_block:
+    kfree(block);
+    return NV_FALSE;
+}
+
+static NvBool nv_arena_usable(nv_alloc_t *at)
+{
+    return READ_ONCE(nv_arena_limit) != 0 &&
+           NV_MAY_SLEEP() &&
+           (at->cache_type == NV_MEMORY_CACHED ||
+            (NV_SET_BLOCK_MEMORY_TYPE_SUPPORTED && !at->flags.aliased));
+}
+
+/*
+ * Fill page_table[first..] of an order-0 allocation, less than a pageblock,
+ * from the arena. Returns the number of pages set; the caller allocates the
+ * rest as single pages.
+ */
+static unsigned int nv_arena_alloc(
+    nv_alloc_t *at,
+    unsigned int gfp_mask,
+    unsigned int first
+)
+{
+    gfp_t block_gfp = (gfp_mask & ~(__GFP_DIRECT_RECLAIM | __GFP_RETRY_MAYFAIL | __GFP_ACCOUNT)) |
+                      __GFP_NORETRY | __GFP_NOWARN | __GFP_ZERO;
+    int nid = at->flags.node ? at->node_id : numa_mem_id();
+    NvBool uncached = (at->cache_type != NV_MEMORY_CACHED);
+    unsigned int i = first;
+
+    while (i < at->num_pages)
+    {
+        unsigned int max = min(at->num_pages - i, (unsigned int)BITS_PER_LONG);
+        unsigned long dirty = 0;
+        unsigned int n = nv_arena_take(at, i, max, uncached, &dirty);
+
+        //
+        // Also without at->flags.zeroed: a page of another process must not
+        // be handed out as it is, the buddy allocator would clear it with
+        // init_on_free or init_on_alloc. A new block comes cleared.
+        //
+        if (dirty != 0)
+            nv_arena_clear_pages(at, i, dirty, uncached);
+        i += n;
+
+        if (n == max)
+            continue;
+
+        if (!nv_arena_grow_begin())
+            break;
+
+        if (!nv_arena_add_block(nid, block_gfp, uncached))
+        {
+            nv_arena_grow_abort();
+            break;
+        }
+    }
+
+    if (i != first)
+        os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_ARENA,
+                               (NvU64)(i - first) * PAGE_SIZE);
+
+    if (i != at->num_pages)
+        os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_ARENA_FALLBACK,
+                               (NvU64)(at->num_pages - i) * PAGE_SIZE);
+
+    return i - first;
+}
+
+// Give the arena pages of at back to their blocks
+static void nv_arena_free_pages(nv_alloc_t *at)
+{
+    NvBool trim = NV_FALSE;
+    unsigned int i;
+
+    for (i = at->arena_first; i < at->arena_first + at->arena_pages; i++)
+    {
+        struct page *page = NV_GET_PAGE_STRUCT(at->page_table[i].phys_addr);
+        nv_arena_block_t *block = nv_arena_block_of(page);
+        unsigned int k = page_to_pfn(page) & (NV_SYSMEM_BLOCK_PAGES - 1);
+        NvBool lost = (page_ref_count(page) != 1);
+        unsigned long flags;
+
+        // Cannot happen: the block is not released while it has pages out
+        if (WARN_ON_ONCE(block == NULL))
+            continue;
+
+        // Its other holder frees it like any other page, so write-back
+        if (lost && block->uncached)
+            nv_set_page_range_memory_type(page, 1, NV_TRUE);
+
+        spin_lock_irqsave(&nv_arena_lock, flags);
+        if (lost)
+        {
+            block->lost++;
+        }
+        else
+        {
+            __set_bit(k, NV_ARENA_FREE_MAP(block));
+            __set_bit(k, NV_ARENA_DIRTY_MAP(block));
+            block->free++;
+        }
+        nv_arena_used--;
+        WRITE_ONCE(nv_arena_last_demand[block->uncached], jiffies);
+        if (nv_arena_block_empty(block))
+        {
+            nv_arena_mod_empty(block, 1);
+            if (nv_arena_empty[block->uncached] > NV_ARENA_KEEP)
+                trim = NV_TRUE;
+        }
+        spin_unlock_irqrestore(&nv_arena_lock, flags);
+
+        if (lost)
+            put_page(page);
+    }
+
+    at->flags.arena = NV_FALSE;
+
+    if (trim && READ_ONCE(nv_mem_pool_trim_enabled))
+        queue_delayed_work(system_unbound_wq, &nv_mem_pool_trim_work, NV_MEM_POOL_TRIM_PERIOD);
+}
+
+/*
+ * Give a block back to the buddy allocator, taken out of the lists and
+ * nv_arena_xa already. Its lost pages are freed by their other holders.
+ */
+static void nv_arena_release_block(nv_arena_block_t *block)
+{
+    unsigned long start = 0;
+    unsigned long end, k;
+
+    // In runs of free pages: one run of the whole block unless pages were lost
+    while ((start = find_next_bit(NV_ARENA_FREE_MAP(block), NV_SYSMEM_BLOCK_PAGES, start)) <
+           NV_SYSMEM_BLOCK_PAGES)
+    {
+        end = find_next_zero_bit(NV_ARENA_FREE_MAP(block), NV_SYSMEM_BLOCK_PAGES, start);
+
+        if (block->uncached)
+            nv_set_page_range_memory_type(block->page + start, end - start, NV_TRUE);
+
+        for (k = start; k < end; k++)
+            __free_page(block->page + k);
+
+        start = end;
+    }
+
+    kfree(block);
+}
+
+/*
+ * Give up to nr empty blocks of the given type back while more than keep
+ * are left. Returns the number of blocks given back.
+ */
+static unsigned long nv_arena_release_empty(NvBool uncached, unsigned long nr, unsigned long keep)
+{
+    nv_arena_block_t *block, *next;
+    unsigned long released = 0;
+    unsigned long flags;
+    LIST_HEAD(list);
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    list_for_each_entry_safe(block, next, &nv_arena_lists[uncached], list_node)
+    {
+        if (released == nr || nv_arena_empty[uncached] <= keep)
+            break;
+
+        if (!nv_arena_block_empty(block))
+            continue;
+
+        nv_arena_mod_empty(block, -1);
+        list_move(&block->list_node, &list);
+        nv_arena_blocks[uncached]--;
+        nv_arena_reserved--;
+        released++;
+    }
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+
+    // No page of these blocks is out, so no free looks them up
+    list_for_each_entry_safe(block, next, &list, list_node)
+    {
+        list_del(&block->list_node);
+        xa_erase(&nv_arena_xa, page_to_pfn(block->page) >> NV_SYSMEM_BLOCK_ORDER);
+        nv_arena_release_block(block);
+    }
+
+    return released;
+}
+
+/*
+ * Run by the trim work: gives back the empty blocks of a type idle for
+ * NV_ARENA_IDLE, all but NV_ARENA_KEEP. Returns whether a type still holds
+ * more empty blocks than that.
+ */
+static NvBool nv_arena_idle_trim(void)
+{
+    NvBool pending = NV_FALSE;
+    unsigned int uncached;
+
+    for (uncached = 0; uncached < 2; uncached++)
+    {
+        if (READ_ONCE(nv_arena_empty[uncached]) <= NV_ARENA_KEEP)
+            continue;
+
+        if (time_before(jiffies, READ_ONCE(nv_arena_last_demand[uncached]) + NV_ARENA_IDLE))
+        {
+            pending = NV_TRUE;
+            continue;
+        }
+
+        nv_arena_release_empty(uncached, ULONG_MAX, NV_ARENA_KEEP);
+
+        if (READ_ONCE(nv_arena_empty[uncached]) > NV_ARENA_KEEP)
+            pending = NV_TRUE;
+    }
+
+    return pending;
+}
+
+static unsigned long
+nv_arena_shrinker_count
+(
+    struct shrinker *shrinker,
+    struct shrink_control *sc
+)
+{
+    unsigned long blocks = READ_ONCE(nv_arena_empty[0]) + READ_ONCE(nv_arena_empty[1]);
+
+#ifdef SHRINK_EMPTY
+    return (blocks == 0) ? SHRINK_EMPTY : blocks;
+#else
+    return blocks;
+#endif
+}
+
+// Counts in blocks, cached ones first: they need no change of the caching type
+static unsigned long
+nv_arena_shrinker_scan
+(
+    struct shrinker *shrinker,
+    struct shrink_control *sc
+)
+{
+    unsigned long released = nv_arena_release_empty(NV_FALSE, sc->nr_to_scan, 0);
+
+    if (released < sc->nr_to_scan)
+        released += nv_arena_release_empty(NV_TRUE, sc->nr_to_scan - released, 0);
+
+    return (released == 0) ? SHRINK_STOP : released;
+}
+
+static void nv_arena_init(void)
+{
+    unsigned long limit =
+        ((unsigned long)sysmem_arena_mb << (20 - PAGE_SHIFT)) >> NV_SYSMEM_BLOCK_ORDER;
+    unsigned long flags;
+
+    struct shrinker *shrinker;
+
+    if (limit == 0 || num_online_nodes() > 1)
+        return;
+
+#ifdef NV_SHRINKER_ALLOC_PRESENT
+    shrinker = shrinker_alloc(0, "nv-sysmem-arena");
+    if (shrinker == NULL)
+    {
+        nv_printf(NV_DBG_SETUP, "NVRM: %s: failed allocating shrinker\n", __FUNCTION__);
+        return;
+    }
+#else
+    shrinker = &nv_arena_shrinker_storage;
+#endif
+
+    shrinker->count_objects = nv_arena_shrinker_count;
+    shrinker->scan_objects = nv_arena_shrinker_scan;
+    shrinker->seeks = DEFAULT_SEEKS;
+
+#ifdef NV_SHRINKER_ALLOC_PRESENT
+    shrinker_register(shrinker);
+#else
+    register_shrinker(shrinker
+#ifdef NV_REGISTER_SHRINKER_HAS_FMT_ARG
+        , "nv-sysmem-arena"
+#endif
+    );
+#endif
+    nv_arena_shrinker = shrinker;
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    nv_arena_limit = limit;
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+}
+
+// No allocation can run any more, all pages of the arena are back, the trim work is stopped
+static void nv_arena_destroy(void)
+{
+    unsigned long flags;
+    unsigned int uncached;
+
+    if (nv_arena_shrinker != NULL)
+    {
+#ifdef NV_SHRINKER_ALLOC_PRESENT
+        shrinker_free(nv_arena_shrinker);
+#else
+        unregister_shrinker(nv_arena_shrinker);
+#endif
+        nv_arena_shrinker = NULL;
+    }
+
+    spin_lock_irqsave(&nv_arena_lock, flags);
+    nv_arena_limit = 0;
+    spin_unlock_irqrestore(&nv_arena_lock, flags);
+
+    for (uncached = 0; uncached < 2; uncached++)
+    {
+        nv_arena_block_t *block, *next;
+
+        list_for_each_entry_safe(block, next, &nv_arena_lists[uncached], list_node)
+        {
+            // A page still out stays allocated, only the free ones go back
+            if (!WARN_ON(!nv_arena_block_empty(block)))
+                nv_arena_mod_empty(block, -1);
+
+            list_del(&block->list_node);
+            xa_erase(&nv_arena_xa, page_to_pfn(block->page) >> NV_SYSMEM_BLOCK_ORDER);
+            nv_arena_release_block(block);
+        }
+        nv_arena_blocks[uncached] = 0;
+        nv_arena_empty[uncached] = 0;
+    }
+
+    nv_arena_reserved = 0;
+    nv_arena_used = 0;
+}
+
+/*
  * /proc/driver/nvidia/sysmem: the header gives the OS pages allocated by the
  * driver right now per caching type, the cap the uncached pools share and
  * the OS pages in the pageblock reserve with its current target, the part
- * of them that came from CMA and the most the target can grow to, then one
- * line per page pool with the OS pages it holds. Read without the pool
- * locks, so a value may lag one update behind.
+ * of them that came from CMA and the most the target can grow to, and the
+ * OS pages the small-page arena holds, of them handed out, and its limit.
+ * Then one line per page pool with the OS pages it holds, and one per
+ * caching type of the arena (order of its blocks). Read without the pool
+ * and arena locks, so a value may lag one update behind.
  */
 void nv_show_sysmem(struct seq_file *s)
 {
@@ -2125,7 +2757,8 @@ void nv_show_sysmem(struct seq_file *s)
     seq_printf(s, "# pool node order pages uncached_limit_pages=%lu "
                "used_cached_pages=%ld used_wc_pages=%ld used_uc_pages=%ld "
                "reserve_pages=%lu reserve_target_pages=%lu reserve_cma_pages=%lu "
-               "reserve_max_pages=%lu cma_held_pages=%lu cma_pending_pages=%lu\n",
+               "reserve_max_pages=%lu cma_held_pages=%lu cma_pending_pages=%lu "
+               "arena_pages=%lu arena_used_pages=%lu arena_limit_pages=%lu\n",
                NV_UNCACHED_POOL_SUPPORTED ? limit_pages : 0UL,
                atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_CACHED]),
                atomic_long_read(&nv_sysmem_used_pages[NV_SYSMEM_WC]),
@@ -2136,7 +2769,10 @@ void nv_show_sysmem(struct seq_file *s)
                READ_ONCE(nv_block_reserve_target) != 0 ?
                    nv_block_reserve_max << NV_BLOCK_RESERVE_ORDER : 0UL,
                nv_block_cma_held_pages(),
-               nv_block_cma_pending_pages());
+               nv_block_cma_pending_pages(),
+               (READ_ONCE(nv_arena_blocks[0]) + READ_ONCE(nv_arena_blocks[1])) << NV_SYSMEM_BLOCK_ORDER,
+               READ_ONCE(nv_arena_used),
+               READ_ONCE(nv_arena_limit) << NV_SYSMEM_BLOCK_ORDER);
 
     for_each_node_state(node_id, N_MEMORY)
     {
@@ -2153,6 +2789,15 @@ void nv_show_sysmem(struct seq_file *s)
                 seq_printf(s, "uncached %d %u %lu\n", node_id, order,
                            READ_ONCE(uncached->pages_owned) << order);
         }
+    }
+
+    // Single-node only, see nv_arena_init()
+    if (READ_ONCE(nv_arena_limit) != 0)
+    {
+        seq_printf(s, "arena_cached %d %u %lu\n", first_online_node, NV_SYSMEM_BLOCK_ORDER,
+                   READ_ONCE(nv_arena_blocks[0]) << NV_SYSMEM_BLOCK_ORDER);
+        seq_printf(s, "arena_uncached %d %u %lu\n", first_online_node, NV_SYSMEM_BLOCK_ORDER,
+                   READ_ONCE(nv_arena_blocks[1]) << NV_SYSMEM_BLOCK_ORDER);
     }
 
     mutex_unlock(&nv_page_pools_lock);
@@ -2194,6 +2839,7 @@ done:
     if (rc == 0)
     {
         nv_block_reserve_init();
+        nv_arena_init();
         WRITE_ONCE(nv_mem_pool_trim_enabled, NV_TRUE);
     }
 
@@ -2212,6 +2858,7 @@ void nv_destroy_page_pools(void)
     WRITE_ONCE(nv_mem_pool_trim_enabled, NV_FALSE);
     cancel_delayed_work_sync(&nv_mem_pool_trim_work);
 
+    nv_arena_destroy();
     nv_block_reserve_destroy();
 
     for_each_node_state(node_id, N_MEMORY)
@@ -2409,6 +3056,28 @@ static void nv_account_mm_free(nv_linux_mm_free_work_t *mm_work)
     queue_work(nv_percpu_wq, &mm_work->task);
 }
 
+// Set the caching type of page_table[first..end), except the arena pages: their blocks keep theirs
+static void nv_set_memory_type_except_arena(
+    nv_alloc_t *at,
+    NvU32 first,
+    NvU32 end,
+    NvBool bCached
+)
+{
+    NvU32 arena_end = at->arena_first + at->arena_pages;
+
+    if (!at->flags.arena || arena_end <= first || at->arena_first >= end)
+    {
+        nv_set_memory_type(at, first, end - first, bCached);
+        return;
+    }
+
+    if (at->arena_first > first)
+        nv_set_memory_type(at, first, at->arena_first - first, bCached);
+    if (end > arena_end)
+        nv_set_memory_type(at, arena_end, end - arena_end, bCached);
+}
+
 void
 nv_free_system_pages
 (
@@ -2435,7 +3104,7 @@ nv_free_system_pages
 
         page_pool = nv_mem_pool_get(likely_node_id, at->order);
 
-        if (nv_uncached_pool_usable(at) && !at->flags.blocks)
+        if (nv_uncached_pool_usable(at) && !at->flags.blocks && !at->flags.arena)
             uncached_pool = nv_mem_pool_get_uncached(likely_node_id, at->order);
     }
 
@@ -2451,7 +3120,7 @@ nv_free_system_pages
             return;
         }
 
-        nv_set_memory_type(at, 0, at->num_pages, NV_TRUE);
+        nv_set_memory_type_except_arena(at, 0, at->num_pages, NV_TRUE);
     }
 
     for (i = 0; i < num_pages; i++)
@@ -2488,11 +3157,19 @@ nv_free_system_pages
             if (at->flags.cma && nv_block_cma_owns(NV_GET_PAGE_STRUCT(page_ptr->phys_addr)))
                 continue;
 
+            // Given back to the arena below
+            if (at->flags.arena && base_os_page >= at->arena_first &&
+                base_os_page < at->arena_first + at->arena_pages)
+                continue;
+
             NV_FREE_PAGES(page_ptr->virt_addr, at->order);
         }
 
         if (at->flags.cma)
             nv_block_cma_free_pages(at, i);
+
+        if (at->flags.arena)
+            nv_arena_free_pages(at);
     }
 
     nv_printf(NV_DBG_MEMINFO,
@@ -2684,6 +3361,24 @@ nv_alloc_system_pages
             at->flags.pool = NV_FALSE;
         }
         i += num_block_pages;
+
+        //
+        // A rest of less than a pageblock comes from the arena. Its pages
+        // go back there on free, not to the pools.
+        //
+        if (i < num_pages && num_pages - i < NV_SYSMEM_BLOCK_PAGES && nv_arena_usable(at))
+        {
+            unsigned int num_arena_pages = nv_arena_alloc(at, gfp_mask, i);
+
+            if (num_arena_pages != 0)
+            {
+                at->flags.arena = NV_TRUE;
+                at->flags.pool = NV_FALSE;
+                at->arena_first = i;
+                at->arena_pages = num_arena_pages;
+            }
+            i += num_arena_pages;
+        }
     }
 
     for (; i < num_pages; i++)
@@ -2730,7 +3425,7 @@ nv_alloc_system_pages
     {
         NvU32 first = num_uncached_pool_pages * os_pages_in_page;
 
-        nv_set_memory_type(at, first, at->num_pages - first, NV_FALSE);
+        nv_set_memory_type_except_arena(at, first, at->num_pages, NV_FALSE);
     }
 
     switch (at->cache_type)

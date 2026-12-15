@@ -993,9 +993,12 @@ typedef struct nv_alloc_s {
         NvBool fail_fast   : 1;
         NvBool blocks      : 1;
         NvBool cma         : 1;
+        NvBool arena       : 1;
     } flags;
     unsigned int   cache_type;
     NvU8           sysmem_kind;         /* 1 + nv_sysmem_kind_t while counted in /proc/driver/nvidia/sysmem, else 0 */
+    unsigned int   arena_first;         /* page_table[arena_first..] came from the small-page arena, */
+    unsigned int   arena_pages;         /* arena_pages of them, if flags.arena */
     unsigned int   num_pages;
     unsigned int   order;
     unsigned int   size;
