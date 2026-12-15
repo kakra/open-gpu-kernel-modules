@@ -266,6 +266,9 @@ static const char * const nv_vram_pressure_names[NV_VRAM_PRESSURE_EVENT_COUNT] =
     [NV_VRAM_PRESSURE_PAGE_POOL_TRIM]      = "page_pool_trim",
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK_CMA]    = "sysmem_block_cma",
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK_TAIL]   = "sysmem_block_tail",
+    [NV_VRAM_PRESSURE_SYSMEM_ARENA]        = "sysmem_arena",
+    [NV_VRAM_PRESSURE_SYSMEM_ARENA_BLOCK]  = "sysmem_arena_block",
+    [NV_VRAM_PRESSURE_SYSMEM_ARENA_FALLBACK] = "sysmem_arena_fallback",
 };
 
 static int
