@@ -995,6 +995,11 @@ VrrUnstallTimer(void *dataPtr, NvU32 dataU32)
  *    fence: it would show up during that repeat's scanout.
  *  - Stop for a while if new frames keep arriving during repeats, like amdgpu's
  *    flip interval workaround stops varying the refresh rate.
+ *
+ * With the vrr_lfc_lowest_multiplier module parameter, LFC only starts once
+ * frames are longer than the minimum refresh rate allows, and the multiplier
+ * is the lowest one that fits in the VRR range instead of the one closest to
+ * its middle.
  */
 #define NVKMS_VRR_LFC_MAX_MARGIN_US   2500
 #define NVKMS_VRR_LFC_DRIFT_MARGIN_US 2000
@@ -1014,19 +1019,11 @@ static NvU32 LfcMidPointDelta(const NvU32 frameUs, const NvU32 multiplier,
 }
 
 /*!
- * Choose how many refreshes to split a frame into.
- *
- * \param[in] frameUs     The duration of the frame.
- * \param[in] minUs       The duration of a refresh at the maximum refresh rate.
- * \param[in] maxUs       The duration of a refresh at the minimum refresh rate.
- * \param[in] maxFrameUs  The frame duration that LFC is centered on.
- * \param[in] current     The current multiplier, or 0 if there is none.
- *
- * \return  The number of refreshes; less than 2 means no repeats.
+ * Choose the multiplier closest to the middle of the VRR range, like amdgpu.
  */
-static NvU32 LfcChooseMultiplier(const NvU32 frameUs, const NvU32 minUs,
-                                 const NvU32 maxUs, const NvU32 maxFrameUs,
-                                 const NvU32 current)
+static NvU32 LfcMidPointMultiplier(const NvU32 frameUs, const NvU32 minUs,
+                                   const NvU32 maxUs, const NvU32 maxFrameUs,
+                                   const NvU32 current)
 {
     const NvU32 midPointUs = (minUs + maxUs) / 2;
     const NvU32 minIntervalUs = minUs + NVKMS_VRR_LFC_GUARD_US;
@@ -1056,6 +1053,57 @@ static NvU32 LfcChooseMultiplier(const NvU32 frameUs, const NvU32 minUs,
         ((frameUs / current) >= minIntervalUs)) {
         multiplier = current;
     }
+
+    return multiplier;
+}
+
+/*!
+ * Choose the lowest multiplier whose refresh interval fits below maxFrameUs,
+ * e.g. 30 fps at 60 Hz rather than 90 Hz. That keeps the refresh rate as low
+ * and as steady as possible, at the cost of less slack before the hardware
+ * timer repeats the frame by itself.
+ */
+static NvU32 LfcLowestMultiplier(const NvU32 frameUs, const NvU32 maxFrameUs,
+                                 const NvU32 current)
+{
+    NvU32 multiplier = 1;
+
+    while ((frameUs / multiplier) > maxFrameUs) {
+        multiplier++;
+    }
+
+    /*
+     * Only step down from the current multiplier once the lower one fits with
+     * some room to spare, so that a frame rate right at the boundary doesn't
+     * switch back and forth.
+     */
+    if ((current == (multiplier + 1)) &&
+        ((frameUs / multiplier) + NVKMS_VRR_LFC_GUARD_US > maxFrameUs)) {
+        multiplier = current;
+    }
+
+    return multiplier;
+}
+
+/*!
+ * Choose how many refreshes to split a frame into.
+ *
+ * \param[in] frameUs     The duration of the frame.
+ * \param[in] minUs       The duration of a refresh at the maximum refresh rate.
+ * \param[in] maxUs       The duration of a refresh at the minimum refresh rate.
+ * \param[in] maxFrameUs  The frame duration that LFC is centered on.
+ * \param[in] current     The current multiplier, or 0 if there is none.
+ *
+ * \return  The number of refreshes; less than 2 means no repeats.
+ */
+static NvU32 LfcChooseMultiplier(const NvU32 frameUs, const NvU32 minUs,
+                                 const NvU32 maxUs, const NvU32 maxFrameUs,
+                                 const NvU32 current)
+{
+    const NvU32 minIntervalUs = minUs + NVKMS_VRR_LFC_GUARD_US;
+    NvU32 multiplier = nvkms_vrr_lfc_lowest_multiplier() ?
+        LfcLowestMultiplier(frameUs, maxFrameUs, current) :
+        LfcMidPointMultiplier(frameUs, minUs, maxUs, maxFrameUs, current);
 
     while ((multiplier > 1) && ((frameUs / multiplier) < minIntervalUs)) {
         multiplier--;
@@ -1240,7 +1288,18 @@ void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
     marginUs = NV_MIN(maxUs - (2 * minUs), NVKMS_VRR_LFC_MAX_MARGIN_US);
     maxFrameUs = maxUs - marginUs;
 
-    if ((pLfc->frameUs + (marginUs / 2)) < maxFrameUs) {
+    if (nvkms_vrr_lfc_lowest_multiplier()) {
+        /*
+         * Show a frame that still fits in the VRR range once, e.g. 50 fps at
+         * 50 Hz on a 48 Hz minimum, and only repeat frames that are longer
+         * than the minimum refresh rate allows.
+         */
+        if ((pLfc->frameUs + (marginUs / 2)) < maxUs) {
+            pLfc->active = FALSE;
+        } else if (pLfc->frameUs > maxUs) {
+            pLfc->active = TRUE;
+        }
+    } else if ((pLfc->frameUs + (marginUs / 2)) < maxFrameUs) {
         pLfc->active = FALSE;
     } else if (pLfc->frameUs > (maxFrameUs + (marginUs / 2))) {
         pLfc->active = TRUE;

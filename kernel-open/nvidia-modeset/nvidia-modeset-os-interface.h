@@ -131,6 +131,7 @@ NvBool nvkms_enable_overlay_layers(void);
 NvBool nvkms_opportunistic_flip_sync(void);
 NvBool nvkms_modeset_changed_heads_only(void);
 NvBool nvkms_vrr_lfc(void);
+NvBool nvkms_vrr_lfc_lowest_multiplier(void);
 
 /*
  * What LFC did, for kprobes: functions in the NVKMS core can't be probed.

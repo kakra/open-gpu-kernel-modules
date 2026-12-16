@@ -122,6 +122,13 @@ MODULE_PARM_DESC(vrr_lfc,
                  "minimum VRR refresh rate, repeat frames at a predicted interval "
                  "instead of only when the display's minimum refresh rate forces it");
 
+static bool vrr_lfc_lowest_multiplier = false;
+module_param_named(vrr_lfc_lowest_multiplier, vrr_lfc_lowest_multiplier, bool, 0644);
+MODULE_PARM_DESC(vrr_lfc_lowest_multiplier,
+                 "Low framerate compensation: repeat each frame as few times as fits "
+                 "in the VRR range (e.g. 30 fps at 60 Hz), instead of choosing the "
+                 "refresh rate closest to the middle of the range");
+
 /* These parameters are used for fault injection tests.  Normally the defaults
  * should be used. */
 MODULE_PARM_DESC(fail_malloc, "Fail the Nth call to nvkms_alloc");
@@ -315,6 +322,11 @@ NvBool nvkms_modeset_changed_heads_only(void)
 NvBool nvkms_vrr_lfc(void)
 {
     return READ_ONCE(vrr_lfc);
+}
+
+NvBool nvkms_vrr_lfc_lowest_multiplier(void)
+{
+    return READ_ONCE(vrr_lfc_lowest_multiplier);
 }
 
 noinline void nvkms_vrr_lfc_event(NvU32 apiHead, enum NvKmsVrrLfcEvent event)
