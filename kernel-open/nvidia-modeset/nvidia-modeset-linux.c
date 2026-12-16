@@ -330,7 +330,8 @@ NvBool nvkms_vrr_lfc_lowest_multiplier(void)
     return READ_ONCE(vrr_lfc_lowest_multiplier);
 }
 
-noinline void nvkms_vrr_lfc_event(NvU32 apiHead, enum NvKmsVrrLfcEvent event)
+noinline void nvkms_vrr_lfc_event(NvU32 gpuId, NvU32 apiHead,
+                                  enum NvKmsVrrLfcEvent event)
 {
 }
 

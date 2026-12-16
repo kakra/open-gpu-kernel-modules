@@ -135,6 +135,7 @@ NvBool nvkms_vrr_lfc_lowest_multiplier(void);
 
 /*
  * What LFC did, for kprobes: functions in the NVKMS core can't be probed.
+ * apiHead tells apart the displays of one GPU, gpuId the GPUs.
  */
 enum NvKmsVrrLfcEvent {
     NVKMS_VRR_LFC_EVENT_REPEAT = 0,
@@ -143,7 +144,8 @@ enum NvKmsVrrLfcEvent {
     NVKMS_VRR_LFC_EVENT_COLLISION = 3,
     NVKMS_VRR_LFC_EVENT_BACKOFF = 4,
 };
-void nvkms_vrr_lfc_event(NvU32 apiHead, enum NvKmsVrrLfcEvent event);
+void nvkms_vrr_lfc_event(NvU32 gpuId, NvU32 apiHead,
+                         enum NvKmsVrrLfcEvent event);
 NvBool nvkms_debug_logging(void);
 void nvkms_extcon_report_hdmi(NvBool state);
 void nvkms_extcon_report_hdmi_audio(NvBool state);
