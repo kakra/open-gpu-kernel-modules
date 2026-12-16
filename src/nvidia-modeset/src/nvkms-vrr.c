@@ -1002,6 +1002,7 @@ VrrUnstallTimer(void *dataPtr, NvU32 dataU32)
  * its middle.
  */
 #define NVKMS_VRR_LFC_MAX_MARGIN_US   2500
+#define NVKMS_VRR_LFC_MIN_HYSTERESIS_US 1000
 #define NVKMS_VRR_LFC_DRIFT_MARGIN_US 2000
 #define NVKMS_VRR_LFC_GUARD_US        1000
 #define NVKMS_VRR_LFC_MAX_FRAME_US    200000
@@ -1258,7 +1259,7 @@ void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
     const NvU64 intervalUs = nowUs - pLfc->lastFlipUs;
     const NvU64 lastRepeatUs = pLfc->lastRepeatUs;
     const NvU32 prevIntervalUs = pLfc->lastIntervalUs;
-    NvU32 minUs = 0, maxUs = 0, marginUs, maxFrameUs;
+    NvU32 minUs = 0, maxUs = 0, marginUs, maxFrameUs, engageUs, hysteresisUs;
     const NvBool haveRange =
         LfcGetRefreshRange(pDispEvo, apiHead, &minUs, &maxUs);
 
@@ -1309,14 +1310,21 @@ void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
          * 50 Hz on a 48 Hz minimum, and only repeat frames that are longer
          * than the minimum refresh rate allows.
          */
-        if ((pLfc->frameUs + (marginUs / 2)) < maxUs) {
-            pLfc->active = FALSE;
-        } else if (pLfc->frameUs > maxUs) {
-            pLfc->active = TRUE;
-        }
-    } else if ((pLfc->frameUs + (marginUs / 2)) < maxFrameUs) {
+        engageUs = maxUs;
+        hysteresisUs = NV_MAX(marginUs / 2, NVKMS_VRR_LFC_MIN_HYSTERESIS_US);
+    } else {
+        engageUs = maxFrameUs + (marginUs / 2);
+        hysteresisUs = NV_MAX(marginUs, NVKMS_VRR_LFC_MIN_HYSTERESIS_US);
+    }
+
+    /*
+     * The margin shrinks to nothing when the maximum refresh rate is close to
+     * twice the minimum, so keep a minimum gap between switching LFC on and
+     * off: otherwise a steady frame rate at the threshold switches every frame.
+     */
+    if ((pLfc->frameUs + hysteresisUs) < engageUs) {
         pLfc->active = FALSE;
-    } else if (pLfc->frameUs > (maxFrameUs + (marginUs / 2))) {
+    } else if (pLfc->frameUs > engageUs) {
         pLfc->active = TRUE;
     }
 
