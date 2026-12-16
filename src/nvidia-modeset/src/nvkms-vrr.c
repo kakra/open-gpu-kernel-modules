@@ -1005,7 +1005,14 @@ VrrUnstallTimer(void *dataPtr, NvU32 dataU32)
 #define NVKMS_VRR_LFC_DRIFT_MARGIN_US 2000
 #define NVKMS_VRR_LFC_GUARD_US        1000
 #define NVKMS_VRR_LFC_MAX_FRAME_US    200000
+/*
+ * Collisions raise a score by NVKMS_VRR_LFC_COLLISION_COST and frames without
+ * one lower it by 1, so that LFC backs off when more than about a third of the
+ * repeated frames collide, not only when NVKMS_VRR_LFC_MAX_COLLISIONS collide
+ * in a row.
+ */
 #define NVKMS_VRR_LFC_MAX_COLLISIONS  5
+#define NVKMS_VRR_LFC_COLLISION_COST  2
 #define NVKMS_VRR_LFC_BACKOFF_US      2000000
 /*
  * How much earlier than a repeat is due to set its timer: about how long the
@@ -1266,13 +1273,17 @@ void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
 
     if (haveRange && (lastRepeatUs != 0)) {
         if ((nowUs - lastRepeatUs) >= minUs) {
-            pLfc->collisions = 0;
+            if (pLfc->collisionScore > 0) {
+                pLfc->collisionScore--;
+            }
         } else {
             nvkms_vrr_lfc_event(apiHead, NVKMS_VRR_LFC_EVENT_COLLISION);
 
-            if (++pLfc->collisions >= NVKMS_VRR_LFC_MAX_COLLISIONS) {
+            pLfc->collisionScore += NVKMS_VRR_LFC_COLLISION_COST;
+            if (pLfc->collisionScore >=
+                (NVKMS_VRR_LFC_MAX_COLLISIONS * NVKMS_VRR_LFC_COLLISION_COST)) {
                 nvkms_vrr_lfc_event(apiHead, NVKMS_VRR_LFC_EVENT_BACKOFF);
-                pLfc->collisions = 0;
+                pLfc->collisionScore = 0;
                 pLfc->backoffUntilUs = nowUs + NVKMS_VRR_LFC_BACKOFF_US;
             }
         }
