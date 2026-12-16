@@ -1007,7 +1007,11 @@ VrrUnstallTimer(void *dataPtr, NvU32 dataU32)
 #define NVKMS_VRR_LFC_MAX_FRAME_US    200000
 #define NVKMS_VRR_LFC_MAX_COLLISIONS  5
 #define NVKMS_VRR_LFC_BACKOFF_US      2000000
-#define NVKMS_VRR_LFC_TIMER_SLACK_US  1000
+/*
+ * How much earlier than a repeat is due to set its timer: about how long the
+ * timer callback takes to run on the nvkms kthread after the hrtimer fires.
+ */
+#define NVKMS_VRR_LFC_TIMER_SLACK_US  100
 
 static NvU32 LfcMidPointDelta(const NvU32 frameUs, const NvU32 multiplier,
                               const NvU32 midPointUs)
@@ -1187,9 +1191,9 @@ static void LfcScheduleRepeat(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
                earliestUs);
 
     pLfc->repeatTimer =
-        nvkms_alloc_timer(LfcRepeatTimer, pDispEvo, apiHead,
-                          (targetUs > (nowUs + NVKMS_VRR_LFC_TIMER_SLACK_US)) ?
-                              (targetUs - nowUs - NVKMS_VRR_LFC_TIMER_SLACK_US) : 0);
+        nvkms_alloc_hrtimer(LfcRepeatTimer, pDispEvo, apiHead,
+                            (targetUs > (nowUs + NVKMS_VRR_LFC_TIMER_SLACK_US)) ?
+                                (targetUs - nowUs - NVKMS_VRR_LFC_TIMER_SLACK_US) : 0);
 }
 
 static void LfcRepeatTimer(void *dataPtr, NvU32 apiHead)
