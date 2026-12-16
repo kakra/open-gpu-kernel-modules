@@ -287,6 +287,17 @@ nvkms_timer_handle_t* nvkms_alloc_timer (nvkms_timer_proc_t *proc,
                                          NvU64 usec);
 
 /*!
+ * Like nvkms_alloc_timer(), but with a high resolution timer: the callback is
+ * called close to usec from now, instead of on a scheduler tick at or after
+ * it. Use this for timers that something on screen depends on.
+ *
+ * Free the returned handle with nvkms_free_timer().
+ */
+nvkms_timer_handle_t* nvkms_alloc_hrtimer(nvkms_timer_proc_t *proc,
+                                          void *dataPtr, NvU32 dataU32,
+                                          NvU64 usec);
+
+/*!
  * Schedule a callback function to be called in the future.
  *
  * This function is like nvkms_alloc_timer() except that instead of returning a
