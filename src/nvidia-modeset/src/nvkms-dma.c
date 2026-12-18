@@ -31,6 +31,7 @@
 
 #define NV_DMA_PUSHER_CHASE_PAD 5
 #define NV_EVO_NOTIFIER_SHORT_TIMEOUT_USEC 3000000 // 3 seconds
+#define NV_EVO_NOTIFIER_STUCK_TIMEOUT_USEC 10000000 // 10 seconds
 
 static void EvoCoreKickoff(NVDmaBufferEvoPtr push_buffer, NvU32 putOffset);
 
@@ -208,6 +209,7 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
     NVDmaBufferEvoPtr p = &pDevEvo->core->pb;
     volatile NvU32 *pNotifier = pDevEvo->core->notifierDma.cpuAddress;
     NvU64 startTime = 0;
+    NvU64 stuckStartTime = 0;
 
     nvAssert(pNotifier != NULL);
     pNotifier += offset;
@@ -236,6 +238,23 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
                          "Lost display notification (%d:0x%08x); "
                          "continuing.", sd, val);
             EvoWriteNotifier(pNotifier, done_value << done_base_bit);
+            return TRUE;
+        }
+
+        /*
+         * The core channel stopped executing: GET never reaches PUT, so the
+         * check above never ends the wait. Callers wait with the NVKMS lock
+         * and often DRM locks held, from the PM notifier on resume too, so
+         * waiting forever hangs the system. Give up instead and leave the
+         * notifier as it is; the display may stay black.
+         */
+        if (nvExceedsTimeoutUSec(pDevEvo, &stuckStartTime,
+                                 NV_EVO_NOTIFIER_STUCK_TIMEOUT_USEC)) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+                         "Display core channel made no progress "
+                         "(%d:0x%08x, GET 0x%x, PUT 0x%x); "
+                         "giving up waiting for the notification.",
+                         sd, val, EvoCoreReadGet(p), p->put_offset);
             return TRUE;
         }
 
