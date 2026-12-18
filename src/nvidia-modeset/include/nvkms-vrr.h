@@ -47,7 +47,9 @@ NvBool nvAnyActiveVrrHeads(const NVDevEvoRec *pDevEvo);
 void nvDisableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState);
 void nvEnableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState);
 void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
-                        const NvBool tearing);
+                        const NvBool tearing, const NvBool latchEvent);
+void nvVrrLfcNotifyFlipLatched(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
+                               const NvU64 latchUs);
 void nvVrrLfcCancel(NVDevEvoPtr pDevEvo);
 void nvCancelVrrFrameReleaseTimers(NVDevEvoPtr pDevEvo,
                                    const NvU32 applyAllowVrrApiHeadMask);
