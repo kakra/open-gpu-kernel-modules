@@ -2174,6 +2174,11 @@ typedef struct _NVVrrLfcState {
     } pendingLatches[NVKMS_VRR_LFC_MAX_PENDING_LATCHES];
     NvU32 latchesPending;
     NvBool active;
+    /*
+     * A main layer flip was submitted and its completion notifier event
+     * hasn't arrived yet; only then ask RM whether the channel is idle.
+     */
+    NvBool flipPending;
 } NVVrrLfcState;
 
 typedef struct _NVDispEvoRec {

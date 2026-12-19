@@ -1193,11 +1193,23 @@ static NvBool LfcGetRefreshRange(const NVDispEvoRec *pDispEvo,
 
 /*!
  * Return whether a flip on the main layer of the apiHead is still pending.
+ *
+ * Asking RM takes the RM API lock and goes to GSP, and this runs with
+ * nvkms_lock held for every repeat. So only ask while a main layer flip was
+ * submitted and nvVrrLfcNotifyFlipLatched() hasn't seen it take effect yet.
+ * Repeats are normally timed from that event, so on the common path the
+ * flip is known to be done. Flips without that event (no client asked for
+ * it) leave the mark set, and this asks every time, as before.
  */
 static NvBool LfcFlipPending(NVDispEvoPtr pDispEvo, const NvU32 apiHead)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NVVrrLfcState *pLfc = &pDispEvo->vrr.lfc[apiHead];
     NvU32 head;
+
+    if (!pLfc->flipPending) {
+        return FALSE;
+    }
 
     FOR_EACH_EVO_HW_HEAD_IN_MASK(pDispEvo->apiHeadState[apiHead].hwHeadsMask, head) {
         NvBool isIdle = FALSE;
@@ -1209,6 +1221,8 @@ static NvBool LfcFlipPending(NVDispEvoPtr pDispEvo, const NvU32 apiHead)
             return TRUE;
         }
     }
+
+    pLfc->flipPending = FALSE;
 
     return FALSE;
 }
@@ -1609,6 +1623,7 @@ void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
     const NvU64 nowUs = nvkms_get_usec();
 
     LfcRecordSubmit(pLfc, nowUs);
+    pLfc->flipPending = TRUE;
 
     if (!latchEvent) {
         // Events of earlier flips would come after this frame started.
@@ -1665,6 +1680,12 @@ void nvVrrLfcNotifyFlipLatched(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
 
     tearing = pLfc->pendingLatches[0].tearing;
     LfcDequeueLatch(pLfc);
+
+    // The last submitted flip took effect: no need to ask RM about it.
+    if (pLfc->latchesPending == 0) {
+        pLfc->flipPending = FALSE;
+    }
+
     LfcNewFrame(pDispEvo, apiHead, tearing, latchUs);
 }
 
