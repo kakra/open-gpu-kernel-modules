@@ -300,6 +300,11 @@ static const char * const nv_fix_hit_names[NV_FIX_HIT_EVENT_COUNT] =
     [NV_FIX_HIT_ISR_BH_INACCESSIBLE]       = "isr_bh_inaccessible",
     [NV_FIX_HIT_AER_RECOVERY_SURVIVED]     = "aer_recovery_survived",
     [NV_FIX_HIT_HWMON_READ_RETRY]          = "hwmon_read_retry",
+    [NV_FIX_HIT_DMA_UNMAP_ALIGN_REFUSED]    = "dma_unmap_align_refused",
+    [NV_FIX_HIT_DMA_SPLIT_REFUSED]          = "dma_split_refused",
+    [NV_FIX_HIT_DMA_UNMAP_FREE_RETAINED]    = "dma_unmap_free_retained",
+    [NV_FIX_HIT_GVAS_UNMAP_REFUSED]         = "gvas_unmap_refused",
+    [NV_FIX_HIT_DMA_UNMAP_SHIFT_NORMALIZED] = "dma_unmap_shift_normalized",
 };
 
 static int

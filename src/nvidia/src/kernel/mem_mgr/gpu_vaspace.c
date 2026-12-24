@@ -55,6 +55,7 @@
 #include "deprecated/rmapi_deprecated.h"
 #include "rmapi/rs_utils.h"
 #include "gpu/mem_mgr/vaspace_api.h"
+#include "nv-fix-hits.h"
 
 #include "nvmisc.h"
 
@@ -1851,6 +1852,7 @@ gvaspaceUnmapChecked
     status = _gvaspaceMappingRemove(pGVAS, pGpu, pVASBlock, vaLo, vaHi);
     if (status != NV_OK)
     {
+        os_fix_hit_event(NV_FIX_HIT_GVAS_UNMAP_REFUSED, vaHi - vaLo + 1);
         gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
         return status;
     }

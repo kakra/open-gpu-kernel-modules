@@ -56,6 +56,16 @@ typedef enum
     NV_FIX_HIT_AER_RECOVERY_SURVIVED,
     /* nvidia: a hwmon read hit a GSP write of the sensor page and was retried. */
     NV_FIX_HIT_HWMON_READ_RETRY,
+    /* RM: a full unmap shifted by a sub-big-page offset was moved back to its start. */
+    NV_FIX_HIT_DMA_UNMAP_SHIFT_NORMALIZED,
+    /* RM: a partial unmap was refused because RM would align it differently than ResServ. */
+    NV_FIX_HIT_DMA_UNMAP_ALIGN_REFUSED,
+    /* RM: a partial unmap was refused while staging its split, before the page tables changed. */
+    NV_FIX_HIT_DMA_SPLIT_REFUSED,
+    /* RM: dmaFreeMap failed and the DMA mapping record was kept for ResServ's rollback. */
+    NV_FIX_HIT_DMA_UNMAP_FREE_RETAINED,
+    /* RM: the VA space refused an unmap before its page table walk. */
+    NV_FIX_HIT_GVAS_UNMAP_REFUSED,
     NV_FIX_HIT_EVENT_COUNT
 } nv_fix_hit_event_t;
 

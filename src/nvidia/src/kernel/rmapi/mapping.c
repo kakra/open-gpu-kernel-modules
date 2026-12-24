@@ -30,6 +30,7 @@
 
 #include "rmapi/rs_utils.h"
 #include "rmapi/rmapi_specific.h"
+#include "nv-fix-hits.h"
 
 #include "entry_points.h"
 #include "gpu_mgr/gpu_mgr.h"
@@ -289,6 +290,9 @@ serverInterUnmap_Prologue
                                                      pParams->size) &&
                     (normalizedOffset == pOnlyMapping->dmaOffset))
                 {
+                    // Count it with the part the unmap would have left mapped.
+                    os_fix_hit_event(NV_FIX_HIT_DMA_UNMAP_SHIFT_NORMALIZED,
+                                     pParams->dmaOffset - normalizedOffset);
                     pParams->dmaOffset = normalizedOffset;
                 }
             }

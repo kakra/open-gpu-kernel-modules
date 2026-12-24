@@ -1692,6 +1692,7 @@ virtmemUnmapFrom_IMPL
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoUnmap = NULL;
     PNODE                 pSplitNode = NULL;
     PNODE                 pLeftNode = NULL, pRightNode = NULL;
+    NvBool                bSplitStaging = NV_FALSE;
 
     CLI_DMA_MAPPING_INFO *pDmaMappingInfo   = NULL;
     RsResourceRef        *pSrcMemoryRef     = NULL;
@@ -1867,6 +1868,7 @@ virtmemUnmapFrom_IMPL
                                   &dmaOffset,
                                   &unmapSize))
     {
+        os_fix_hit_event(NV_FIX_HIT_DMA_UNMAP_ALIGN_REFUSED, pParams->size);
         return NV_ERR_INVALID_STATE;
     }
 
@@ -1975,6 +1977,7 @@ virtmemUnmapFrom_IMPL
         {
             PNODE pOriginal = NULL;
 
+            bSplitStaging = NV_TRUE;
             NV_ASSERT_OK_OR_GOTO(status,
                 btreeSearch(dmaOffset, &pOriginal, pVirtualMemory->pDmaMappingList),
                 failed);
@@ -2013,6 +2016,7 @@ virtmemUnmapFrom_IMPL
                 status = NV_ERR_INVALID_STATE;
                 goto failed;
             }
+            bSplitStaging = NV_FALSE;
         }
     }
 
@@ -2036,6 +2040,7 @@ virtmemUnmapFrom_IMPL
             {
                 *pParams->pbRetained = NV_TRUE;
                 status = dmaStatus;
+                os_fix_hit_event(NV_FIX_HIT_DMA_UNMAP_FREE_RETAINED, unmapSize);
                 goto failed;
             }
         }
@@ -2101,6 +2106,9 @@ virtmemUnmapFrom_IMPL
     }
 
 failed:
+    if ((status != NV_OK) && bSplitStaging)
+        os_fix_hit_event(NV_FIX_HIT_DMA_SPLIT_REFUSED, unmapSize);
+
     if (pDmaMappingInfoUnmap != NULL && pDmaMappingInfoUnmap != pDmaMappingInfo)
     {
         memdescFree(pDmaMappingInfoUnmap->pMemDesc);
