@@ -2362,9 +2362,13 @@ static void SaveTrainedFrlCaps(NVDpyEvoPtr pDpyEvo)
  * sink more time. Stop after the last failure that is reported, so that clients
  * can fall back to TMDS on a link that really is dead.
  *
+ * trainedRate is the rate the assessment trained at, or
+ * HDMI_FRL_DATA_RATE_NONE if it didn't train at any rate.
+ *
  * Returns true if the caps were restored, and false otherwise.
  */
-NvBool nvHdmiFrlRestoreTrainedCaps(NVDpyEvoPtr pDpyEvo)
+static NvBool RestoreTrainedFrlCaps(NVDpyEvoPtr pDpyEvo,
+                                    HDMI_FRL_DATA_RATE trainedRate)
 {
     const NVEdidRec *pEdid = &pDpyEvo->edid;
     const NvBool wasRestored = pDpyEvo->hdmi.frlCapsRestored;
@@ -2389,13 +2393,32 @@ NvBool nvHdmiFrlRestoreTrainedCaps(NVDpyEvoPtr pDpyEvo)
     pDpyEvo->hdmi.frlCapsRestored = TRUE;
 
     if (!wasRestored) {
+        /*
+         * A sink that wakes up does this on every power-on, so it is no
+         * warning. The next assessments or the next modeset tell whether the
+         * link really got worse.
+         */
         pDpyEvo->hdmi.frlRestoredAssessments = 0;
-        nvEvoLogDisp(pDpyEvo->pDispEvo, EVO_LOG_WARN,
-                     "HDMI FRL link assessment didn't reach the rate of the "
-                     "last link training, keeping its caps.");
+        if (trainedRate == HDMI_FRL_DATA_RATE_NONE) {
+            nvEvoLogDisp(pDpyEvo->pDispEvo, EVO_LOG_INFO,
+                         "HDMI FRL link assessment failed, "
+                         "keeping the caps of the last link training.");
+        } else {
+            nvEvoLogDisp(pDpyEvo->pDispEvo, EVO_LOG_INFO,
+                         "HDMI FRL link assessment trained at FRL rate %d "
+                         "only, keeping the caps of the last link training "
+                         "at FRL rate %d.",
+                         trainedRate,
+                         pDpyEvo->hdmi.sinkCaps.linkMaxFRLRate);
+        }
     }
 
     return TRUE;
+}
+
+NvBool nvHdmiFrlRestoreTrainedCaps(NVDpyEvoPtr pDpyEvo)
+{
+    return RestoreTrainedFrlCaps(pDpyEvo, HDMI_FRL_DATA_RATE_NONE);
 }
 
 /*
@@ -2458,7 +2481,7 @@ NvBool nvHdmiFrlAssessLink(NVDpyEvoPtr pDpyEvo)
     if (pDpyEvo->hdmi.sinkCaps.linkMaxFRLRate == HDMI_FRL_DATA_RATE_NONE) {
         /* The library reports success when training failed at every rate. */
         return bPerformLinkTrainingToAssess ?
-            nvHdmiFrlRestoreTrainedCaps(pDpyEvo) : FALSE;
+            RestoreTrainedFrlCaps(pDpyEvo, HDMI_FRL_DATA_RATE_NONE) : FALSE;
     }
 
     /*
@@ -2473,7 +2496,8 @@ NvBool nvHdmiFrlAssessLink(NVDpyEvoPtr pDpyEvo)
         pDpyEvo->hdmi.lastTrainedFrl.valid &&
         (pDpyEvo->hdmi.sinkCaps.linkMaxFRLRate <
          pDpyEvo->hdmi.lastTrainedFrl.sinkCaps.linkMaxFRLRate) &&
-        nvHdmiFrlRestoreTrainedCaps(pDpyEvo)) {
+        RestoreTrainedFrlCaps(pDpyEvo,
+                              pDpyEvo->hdmi.sinkCaps.linkMaxFRLRate)) {
         return TRUE;
     }
 
