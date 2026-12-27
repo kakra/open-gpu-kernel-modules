@@ -264,7 +264,7 @@ serverInterUnmap_Prologue
     // multi-mapping sparse allocations, full unmaps, and valid in-bounds
     // partial unmaps.
     //
-    if ((pParams->size != 0ULL) &&
+    if ((pParams->pbRetained != NULL) && (pParams->size != 0ULL) &&
         !pPrivate->bSubdeviceHandleProvided &&
         (pCallContext->pResourceRef != NULL) &&
         (pCallContext->pResourceRef->pResource != NULL) &&
@@ -337,6 +337,7 @@ _rmapiRmUnmapMemoryDma
 
     RS_INTER_UNMAP_PARAMS params;
     RS_INTER_UNMAP_PRIVATE private;
+    NvBool bRetained = NV_FALSE;
 
     NV_ASSERT_OK_OR_RETURN(serverGetClientUnderLock(&g_resServ, pParms->hClient, &pRsClient));
 
@@ -353,6 +354,7 @@ _rmapiRmUnmapMemoryDma
 
     portMemSet(&private, 0, sizeof(private));
     params.pPrivate = &private;
+    params.pbRetained = &bRetained;
 
     return serverInterUnmap(&g_resServ, &params);
 }

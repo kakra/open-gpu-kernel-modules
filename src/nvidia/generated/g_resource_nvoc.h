@@ -90,6 +90,7 @@ struct RS_RES_MAP_TO_PARAMS
 
 struct RS_RES_UNMAP_FROM_PARAMS
 {
+    NvBool    *pbRetained;                ///< Explicit unmap only; synchronous output
     OBJGPU    *pGpu;                      ///< [in]
     NvHandle   hMemory;                   ///< [in]
     NvHandle   hBroadcastDevice;          ///< [in]

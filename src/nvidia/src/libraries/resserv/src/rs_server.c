@@ -2482,7 +2482,10 @@ serverInterUnmapMapping
     status = clientInterUnmap(pClient, pMapperRef, pParams);
 
 done:
-    if (bPartialUnmap && status != NV_OK)
+    // Explicit size-zero unmaps also need rollback if RM retained the mapping.
+    // Automatic teardown must make forward progress through the backrefs.
+    if (status != NV_OK && (bPartialUnmap ||
+        (pParams->pbRetained && *pParams->pbRetained)))
     {
         if (pNewMappingLeft != NULL)
         {

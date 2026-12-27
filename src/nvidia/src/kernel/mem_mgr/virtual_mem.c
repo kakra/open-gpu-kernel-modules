@@ -1593,10 +1593,8 @@ virtmemUnmapFrom_IMPL
     NvBool bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset || unmapSize != pDmaMappingInfo->pMemDesc->Size;
 
     //
-    // Snap partial unmaps outward to the effective mapping page size (clamped
-    // to the existing mapping bounds) using the same logic as ResServ so
-    // RsInterMapping, pDmaMappingList, and gpu_vaspace remain in sync even for
-    // callers that invoke virtmemUnmapFrom_IMPL() directly.
+    // ResServ has already split its records. If RM would choose a different
+    // range, abort before touching the page tables and let ResServ roll back.
     //
     if (bPartialUnmap && !bIsIndirectPeer &&
         _virtmemAlignPartialUnmap(pVirtualMemory,
@@ -1607,8 +1605,7 @@ virtmemUnmapFrom_IMPL
                                   &dmaOffset,
                                   &unmapSize))
     {
-        bPartialUnmap = (dmaOffset != pDmaMappingInfo->DmaOffset) ||
-                        (unmapSize != pDmaMappingInfo->pMemDesc->Size);
+        return NV_ERR_INVALID_STATE;
     }
 
     NV_ASSERT_OR_RETURN(!bPartialUnmap || !bIsIndirectPeer, NV_ERR_INVALID_ARGUMENT);
@@ -1712,6 +1709,19 @@ virtmemUnmapFrom_IMPL
             NV_PRINTF(LEVEL_ERROR,
                       "VirtualMemory dmaFreeMap failed: 0x%x\n",
                       dmaStatus);
+            // Only ordinary explicit NV50 unmaps can retain their records.
+            // Kernel/peer mappings may already have released other resources.
+            // Teardown and failed-map cleanup have no caller to retry the unmap.
+            if ((pParams->pbRetained != NULL) && !pMemory->bRpcAlloc &&
+                pVirtualMemory->bReserveVaOnAlloc && !bIsIndirectPeer &&
+                !pDmaMappingInfo->bP2P &&
+                FLD_TEST_DRF(OS46, _FLAGS, _P2P_ENABLE, _NONE, pDmaMappingInfo->Flags) &&
+                !FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
+            {
+                *pParams->pbRetained = NV_TRUE;
+                status = dmaStatus;
+                goto failed;
+            }
         }
 
         if ((memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FBMEM) &&
@@ -2099,7 +2109,10 @@ virtmemNormalizeShiftedFullUnmap
 
     addrSpace = memdescGetAddressSpace(pDmaMappingInfo->pMemDesc);
     if (!FLD_TEST_DRF(OS46, _FLAGS, _P2P_ENABLE, _NONE, pDmaMappingInfo->Flags) ||
-        ((addrSpace != ADDR_SYSMEM) && (addrSpace != ADDR_FBMEM)))
+        (addrSpace != ADDR_SYSMEM) ||
+        (pDmaMappingInfo->mapPageSize != RM_PAGE_SIZE) ||
+        (memdescGetPageSize(pDmaMappingInfo->pMemDesc,
+                            pDmaMappingInfo->addressTranslation) != RM_PAGE_SIZE))
     {
         return NV_FALSE;
     }
@@ -2142,7 +2155,10 @@ virtmemNormalizeShiftedFullUnmap
         return NV_FALSE;
 
     shift = reqLo - vaStart;
-    if ((shift >= bigPageSize) ||
+    // Only the observed 4K -> 64K promotion needs this workaround. A smaller
+    // shift already rounds back to the base through partial unmap alignment.
+    if ((bigPageSize != 65536ULL) || (shift < RM_PAGE_SIZE) ||
+        (shift >= bigPageSize) ||
         !NV_IS_ALIGNED64(vaStart, bigPageSize) ||
         !NV_IS_ALIGNED64(vaSize, bigPageSize))
     {

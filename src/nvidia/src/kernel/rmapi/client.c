@@ -404,6 +404,7 @@ rmclientInterUnmap_IMPL
     portMemSet(&unmapFromParams, 0, sizeof(unmapFromParams));
 
     unmapFromParams.pMemDesc  = pParams->pMemDesc;
+    unmapFromParams.pbRetained = pParams->pbRetained;
     unmapFromParams.hMemory   = pParams->hMappable;
     unmapFromParams.flags     = pParams->flags;
     unmapFromParams.dmaOffset = pParams->dmaOffset;

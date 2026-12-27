@@ -651,6 +651,7 @@ struct RS_INTER_UNMAP_PARAMS
     API_SECURITY_INFO *pSecInfo;            ///< [in] Security Info
 
     RS_INTER_UNMAP_PRIVATE *pPrivate;       ///< Opaque struct controlled by caller
+    NvBool *pbRetained;                     ///< NULL for teardown and failed map cleanup
 };
 
 /**
