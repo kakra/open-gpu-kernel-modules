@@ -255,7 +255,17 @@ intermapRegisterDmaMapping
         pVirtualMemory->devMemoryTableNode.keyEnd = RES_GET_HANDLE(pVirtualMemory);
         pVirtualMemory->devMemoryTableNode.Data = pVirtualMemory;
 
-        NV_ASSERT_OK_OR_RETURN(btreeInsert(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable));
+        rmStatus = btreeInsert(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable);
+        if (rmStatus != NV_OK)
+        {
+            //
+            // pNode is not linked into pDmaMappingList yet, and the
+            // devMemoryTableNode entry was not inserted; release pNode before
+            // returning instead of leaking it via NV_ASSERT_OK_OR_RETURN.
+            //
+            portMemFree(pNode);
+            return rmStatus;
+        }
         bDevMemoryTableNodeInserted = NV_TRUE;
     }
 
