@@ -1592,6 +1592,24 @@ virtmemUnmapFrom_IMPL
     NvU64 unmapSize = pParams->size;
     NvBool bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset || unmapSize != pDmaMappingInfo->pMemDesc->Size;
 
+    // ResServ has already clipped and aligned explicit requests, including
+    // resolving size zero to the full record. Check against the DMA record
+    // itself before computing any split lengths. Local NV01 frees the whole
+    // VA allocation and cannot represent a partial unmap.
+    if (bPartialUnmap && pParams->pbRetained != NULL &&
+        (!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu)))
+    {
+        NvU64 mappingEnd;
+        NvU64 unmapEnd;
+
+        NV_CHECK_OR_RETURN(LEVEL_ERROR,
+            pVirtualMemory->bReserveVaOnAlloc && unmapSize != 0 &&
+            dmaOffset >= pDmaMappingInfo->DmaOffset &&
+            portSafeAddU64(pDmaMappingInfo->DmaOffset, pDmaMappingInfo->pMemDesc->Size, &mappingEnd) &&
+            portSafeAddU64(dmaOffset, unmapSize, &unmapEnd) && unmapEnd <= mappingEnd,
+            NV_ERR_INVALID_ARGUMENT);
+    }
+
     //
     // ResServ has already split its records. If RM would choose a different
     // range, abort before touching the page tables and let ResServ roll back.
