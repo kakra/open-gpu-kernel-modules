@@ -2220,7 +2220,7 @@ dmaUpdateVASpace_GF100
 
     if (bUnmap)
     {
-         gvaspaceUnmap(pGVAS, pGpu, vaLo, vaHi);
+        status = gvaspaceUnmapChecked(pGVAS, pGpu, vaLo, vaHi);
     }
     else
     {

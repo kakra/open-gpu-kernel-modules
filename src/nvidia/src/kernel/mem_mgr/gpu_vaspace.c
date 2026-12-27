@@ -1822,8 +1822,10 @@ catch:
     return status;
 }
 
-void
-gvaspaceUnmap_IMPL
+// Return failures before the MMU walk to the DMA caller. Once the walk
+// starts, the original mapping can no longer be assumed to be intact.
+NV_STATUS
+gvaspaceUnmapChecked
 (
     OBJGVASPACE *pGVAS,
     OBJGPU      *pGpu,
@@ -1838,14 +1840,20 @@ gvaspaceUnmap_IMPL
 
     // Get VA block.
     pMemBlock = pGVAS->pHeap->eheapGetBlock(pGVAS->pHeap, vaLo, 0);
-    NV_ASSERT_OR_RETURN_VOID(NULL != pMemBlock);
+    NV_ASSERT_OR_RETURN(NULL != pMemBlock, NV_ERR_INVALID_ARGUMENT);
     pVASBlock = (GVAS_BLOCK*)pMemBlock->pData;
 
-    // Unregister the mapping
-    status = _gvaspaceMappingRemove(pGVAS, pGpu, pVASBlock, vaLo, vaHi);
-    NV_ASSERT_OR_RETURN_VOID(NV_OK == status);
+    // Reserve the walk context before changing the mapping tree.
+    status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx);
+    if (status != NV_OK)
+        return status;
 
-    NV_ASSERT_OR_RETURN_VOID(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx) == NV_OK);
+    status = _gvaspaceMappingRemove(pGVAS, pGpu, pVASBlock, vaLo, vaHi);
+    if (status != NV_OK)
+    {
+        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+        return status;
+    }
 
     if (pVASBlock->flags.bSparse || (pGVAS->flags & VASPACE_FLAGS_SPARSIFIED))
     {
@@ -1858,6 +1866,19 @@ gvaspaceUnmap_IMPL
         NV_ASSERT_OK(mmuWalkUnmap(userCtx.pGpuState->pWalk, vaLo, vaHi));
     }
     gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+    return NV_OK;
+}
+
+void
+gvaspaceUnmap_IMPL
+(
+    OBJGVASPACE *pGVAS,
+    OBJGPU      *pGpu,
+    const NvU64  vaLo,
+    const NvU64  vaHi
+)
+{
+    NV_ASSERT_OK(gvaspaceUnmapChecked(pGVAS, pGpu, vaLo, vaHi));
 }
 
 NV_STATUS
