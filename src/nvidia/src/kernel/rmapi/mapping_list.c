@@ -157,25 +157,17 @@ intermapCreateDmaMapping
     return NV_OK;
 }
 
-//
-// registers/stores a pDmaMapping created by intermapCreateDmaMapping() at the dmaOffset.
-//
-// important: we assume the dmaOffset does NOT change (needs to be re-registerd)
-//
+// The caller owns the detached node until insertion. Data is borrowed.
 NV_STATUS
-intermapRegisterDmaMapping
+intermapPrepareDmaNode
 (
-    RsClient              *pClient,
-    VirtualMemory         *pVirtualMemory,
     PCLI_DMA_MAPPING_INFO  pDmaMapping,
-    NvU64                  dmaOffset
+    NvU64                  dmaOffset,
+    PNODE                 *ppNode
 )
 {
-    Device               *pDevice = staticCast(pVirtualMemory, Memory)->pDevice;
-    NV_STATUS             rmStatus = NV_OK;
     PNODE                 pNode;
     NvU64 alignment = 0;
-    NvBool                bDevMemoryTableNodeInserted = NV_FALSE;
 
     //
     // OS46_FLAGS_DMA_UNICAST_REUSE_ALLOC asked for one more mapping of a VA that
@@ -248,6 +240,27 @@ intermapRegisterDmaMapping
     pNode->keyEnd   = RM_ALIGN_UP(dmaOffset + pDmaMapping->pMemDesc->Size,
                                   alignment) - 1;
     pNode->Data     = pDmaMapping;
+    *ppNode = pNode;
+    return NV_OK;
+}
+
+// Changing dmaOffset requires re-registration.
+NV_STATUS
+intermapRegisterDmaMapping
+(
+    RsClient              *pClient,
+    VirtualMemory         *pVirtualMemory,
+    PCLI_DMA_MAPPING_INFO  pDmaMapping,
+    NvU64                  dmaOffset
+)
+{
+    Device *pDevice = staticCast(pVirtualMemory, Memory)->pDevice;
+    NvBool bDevMemoryTableNodeInserted = NV_FALSE;
+    PNODE pNode = NULL;
+    NV_STATUS rmStatus = intermapPrepareDmaNode(pDmaMapping, dmaOffset, &pNode);
+
+    if (rmStatus != NV_OK)
+        return rmStatus;
 
     if (pVirtualMemory->pDmaMappingList == NULL)
     {
