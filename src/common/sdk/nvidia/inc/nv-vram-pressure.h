@@ -76,6 +76,10 @@ typedef enum
     NV_VRAM_PRESSURE_SYSMEM_ARENA_BLOCK,
     /* kernel: order-0 system memory of less than a pageblock left to single pages, the arena was full or got no pageblock. */
     NV_VRAM_PRESSURE_SYSMEM_ARENA_FALLBACK,
+    /* RM: a PMA video memory allocation failed with NV_ERR_NO_MEMORY. */
+    NV_VRAM_PRESSURE_PMA_ALLOC_FAIL,
+    /* RM: a contiguous PMA video memory allocation failed with NV_ERR_NO_MEMORY. */
+    NV_VRAM_PRESSURE_PMA_CONTIG_FAIL,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 
@@ -85,5 +89,99 @@ void NV_API_CALL os_vram_pressure_event(NvU32 event, NvU64 bytes);
 /* Read one counter: events, bytes and the time of the last event in ns. */
 void NV_API_CALL os_vram_pressure_get(NvU32 event, NvU64 *count, NvU64 *bytes,
                                       NvU64 *last_ns);
+
+/*
+ * Details of the failed contiguous PMA allocations, read by
+ * /proc/driver/nvidia/pma_contig_fail. The last_* fields of one failure are
+ * written one by one, so two failures at once can mix them.
+ */
+typedef struct
+{
+    NvU64 count;
+    NvU64 last_ns;
+    NvU64 last_bytes;
+    NvU64 max_bytes;
+    NvU64 last_page_size;
+    NvU64 last_flags;
+    NvU64 last_largest_free;
+    NvU64 min_largest_free;
+    NvU64 last_free_bytes;
+    /* failures with a PMA eviction callback registered (only nvidia-uvm registers one) */
+    NvU64 evict_cb;
+    /* failures with a free run at least as large as the request */
+    NvU64 largest_fits;
+    /* failures with at least as much free memory as the request in total */
+    NvU64 total_fits;
+    /* failures with enough free memory in total but no run large enough */
+    NvU64 frag_fail;
+    /* time from entering pmaAllocatePages() to the failed return, in ns */
+    NvU64 fail_ns_total;
+    NvU64 fail_ns_max;
+    NvU64 last_fail_ns;
+    /* the same for every NV_ERR_NO_MEMORY failure, contiguous or not */
+    NvU64 nomem_ns_total;
+    NvU64 nomem_ns_max;
+    /* eviction attempts inside pmaAllocatePages(), for any allocation */
+    NvU64 evict_attempts;
+    NvU64 evict_success;
+    NvU64 evict_ns_total;
+    NvU64 evict_ns_max;
+    /* entries into the eviction helpers and their callback invocations */
+    NvU64 contig_entries;
+    NvU64 contig_cb_calls;
+    NvU64 pages_entries;
+    NvU64 pages_cb_calls;
+    /* failed contiguous allocations that called no eviction helper */
+    NvU64 fail_no_helper;
+    /* ... that called one, and the last call failed */
+    NvU64 fail_helper_failed;
+    /* ... that waited for the scrubber and retried with eviction turned off */
+    NvU64 fail_scrub_retired;
+    /* the last failed contiguous allocation */
+    NvU64 last_helper_calls;
+    NvU64 last_helper_status;
+    NvU64 last_scrub_waited;
+    NvU64 last_free_frames_before_scrub;
+    NvU64 last_free_frames_after_scrub;
+    NvU64 last_scrub_retired;
+} nv_pma_contig_fail_t;
+
+typedef enum
+{
+    NV_PMA_EVICT_CONTIG_ENTRY = 0,
+    NV_PMA_EVICT_CONTIG_CB,
+    NV_PMA_EVICT_PAGES_ENTRY,
+    NV_PMA_EVICT_PAGES_CB,
+    NV_PMA_EVICT_HELPER_EVENT_COUNT
+} nv_pma_evict_helper_event_t;
+
+typedef struct
+{
+    NvU32 helper_calls;
+    NvU32 helper_status;
+    NvBool scrub_waited;
+    NvBool scrub_retired;
+    NvU64 free_frames_before_scrub;
+    NvU64 free_frames_after_scrub;
+} nv_pma_alloc_trace_t;
+
+/* Count one failed contiguous PMA allocation that took fail_ns. */
+void NV_API_CALL os_pma_contig_fail_event(NvU64 bytes, NvU64 page_size,
+                                          NvU32 flags, NvU64 largest_free,
+                                          NvU64 free_bytes, NvBool evict_cb,
+                                          NvU64 fail_ns);
+
+/* Record the duration of one PMA allocation that failed for lack of memory. */
+void NV_API_CALL os_pma_nomem_event(NvU64 fail_ns);
+
+/* Record one eviction attempt of PMA, its duration and whether it succeeded. */
+void NV_API_CALL os_pma_evict_event(NvU64 evict_ns, NvBool success);
+
+void NV_API_CALL os_pma_evict_helper_event(NvU32 event);
+
+void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace);
+
+/* Read the details of the failed contiguous PMA allocations. */
+void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats);
 
 #endif /* _NV_VRAM_PRESSURE_H_ */

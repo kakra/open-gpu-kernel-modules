@@ -35,6 +35,8 @@
 #include "gpu/mem_mgr/mem_scrub.h"
 #include "utils/nvprintf.h"
 #include "utils/nvassert.h"
+#include "os/os.h"
+#include "nv-vram-pressure.h"
 
 #if !defined(SRT_BUILD)
 #define PMA_DEBUG 1
@@ -42,6 +44,20 @@
 // disable PMA debug prints on SRTs to not bloat the logs
 #define PMA_DEBUG 0
 #endif
+
+//
+// The times of the failed allocations and the eviction attempts. Not
+// osGetMonotonicTimeNs(): that one counts jiffies, so a duration below one
+// tick (3.3 ms at HZ=300) reads as 0 or a whole tick.
+//
+static NvU64
+_pmaTimeNs(void)
+{
+    NvU64 ns = 0;
+
+    osGetPerformanceCounter(&ns);
+    return ns;
+}
 
 typedef NV_STATUS (*scanFunc)(void *, NvU64, NvU64, NvU64, NvU64, NvU64*, NvU64, NvU64, NvBool, NvU32, NvU64*, NvBool, NvBool);
 
@@ -592,14 +608,15 @@ pmaRegisterRegion
     return status;
 }
 
-NV_STATUS
-pmaAllocatePages
+static NV_STATUS
+_pmaAllocatePages
 (
     PMA                    *pPma,
     NvLength                allocationCount,
     NvU64                   pageSize,
     PMA_ALLOCATION_OPTIONS *allocationOptions,
-    NvU64                  *pPages
+    NvU64                  *pPages,
+    nv_pma_alloc_trace_t   *pTrace
 )
 {
     NvS32 regionList[PMA_REGION_SIZE];
@@ -633,6 +650,7 @@ pmaAllocatePages
     //
     NvBool tryEvict = NV_TRUE;
     NvBool tryAlloc = NV_TRUE;
+    NvU64 evictStartNs;
 
     if (pPma == NULL || pPages == NULL || allocationCount == 0
         || (pageSize != _PMA_64KB && pageSize != _PMA_128KB && pageSize != _PMA_2MB && pageSize != _PMA_512MB)
@@ -964,7 +982,12 @@ pmaAllocatePages_retry:
                                       (evictStart - addrBase) >> PMA_PAGE_SHIFT,
                                       (evictEnd - addrBase) >> PMA_PAGE_SHIFT);
 
+                evictStartNs = _pmaTimeNs();
                 status = _pmaEvictContiguous(pPma, pMap, evictStart, evictEnd, prot);
+                os_pma_evict_event(_pmaTimeNs() - evictStartNs,
+                                   status == NV_OK);
+                pTrace->helper_calls++;
+                pTrace->helper_status = status;
             }
             else
             {
@@ -994,9 +1017,14 @@ pmaAllocatePages_retry:
                                       (evictPhysBegin - addrBase) >> PMA_PAGE_SHIFT,
                                       (evictPhysEnd - addrBase) >> PMA_PAGE_SHIFT);
 
+                evictStartNs = _pmaTimeNs();
                 status = _pmaEvictPages(pPma, pMap, curPages, numPagesLeftToAllocate,
                                         pPages, numPagesAllocatedSoFar, pageSize,
                                         evictPhysBegin, evictPhysEnd, prot);
+                os_pma_evict_event(_pmaTimeNs() - evictStartNs,
+                                   status == NV_OK);
+                pTrace->helper_calls++;
+                pTrace->helper_status = status;
             }
 
             if (status == NV_OK)
@@ -1062,6 +1090,14 @@ pmaAllocatePages_retry:
 
         NV_PRINTF(LEVEL_INFO, "Waiting for scrubber\n");
 
+        if (tryAlloc)
+        {
+            NvU64 freeBytes;
+
+            pmaGetFreeMemory(pPma, &freeBytes);
+            pTrace->free_frames_before_scrub = freeBytes >> PMA_PAGE_SHIFT;
+        }
+
         status = scrubCheckAndWaitForSize(pPma->pScrubObj, numPagesLeftToAllocate,
                                           pageSize, &pPmaScrubList, &count);
 
@@ -1087,6 +1123,13 @@ pmaAllocatePages_retry:
         //
         if (tryAlloc)
         {
+            NvU64 freeBytes;
+
+            pmaGetFreeMemory(pPma, &freeBytes);
+            pTrace->free_frames_after_scrub = freeBytes >> PMA_PAGE_SHIFT;
+            pTrace->scrub_waited = NV_TRUE;
+            pTrace->scrub_retired = tryEvict;
+
             tryAlloc = NV_FALSE;
             tryEvict = NV_FALSE;
             NV_PRINTF(LEVEL_INFO, "Retrying after waiting for scrubber\n");
@@ -1289,6 +1332,74 @@ scrub_fatal:
     portSyncMutexRelease(pPma->pAllocLock);
     return status;
 
+}
+
+/*
+ * Count the allocations that fail for lack of memory. For a contiguous one,
+ * record the request, the largest free run and the free memory, so that
+ * fragmentation can be told from placement. pmaGetLargestFree() and
+ * pmaGetFreeMemory() take the PMA lock, which _pmaAllocatePages() has
+ * released on every return. For a failed contiguous one, also record
+ * whether it called an eviction helper and with what result, and the free
+ * frames around its first wait for the scrubber, after which it retries
+ * with eviction turned off.
+ */
+NV_STATUS
+pmaAllocatePages
+(
+    PMA                    *pPma,
+    NvLength                allocationCount,
+    NvU64                   pageSize,
+    PMA_ALLOCATION_OPTIONS *allocationOptions,
+    NvU64                  *pPages
+)
+{
+    static volatile NvU32 contigFailLogged;
+    NV_STATUS status;
+    NvU64 bytes, largestFree, regionBase, largestOffset, freeBytes;
+    NvU32 flags;
+    NvBool bEvictCb;
+    NvU64 startNs, failNs;
+    nv_pma_alloc_trace_t trace = { 0 };
+
+    startNs = _pmaTimeNs();
+    status = _pmaAllocatePages(pPma, allocationCount, pageSize,
+                               allocationOptions, pPages, &trace);
+    if (status != NV_ERR_NO_MEMORY)
+        return status;
+
+    failNs = _pmaTimeNs() - startNs;
+    os_pma_nomem_event(failNs);
+
+    bytes = (NvU64)allocationCount * pageSize;
+    os_vram_pressure_event(NV_VRAM_PRESSURE_PMA_ALLOC_FAIL, bytes);
+
+    flags = allocationOptions->flags;
+    if (!(flags & PMA_ALLOCATE_CONTIGUOUS))
+        return status;
+
+    os_vram_pressure_event(NV_VRAM_PRESSURE_PMA_CONTIG_FAIL, bytes);
+
+    largestOffset = 0;
+    pmaGetLargestFree(pPma, &largestFree, &regionBase, &largestOffset);
+    pmaGetFreeMemory(pPma, &freeBytes);
+    bEvictCb = (pPma->evictPagesCb != NULL);
+
+    os_pma_contig_fail_event(bytes, pageSize, flags, largestFree, freeBytes,
+                             bEvictCb, failNs);
+    os_pma_contig_fail_trace(&trace);
+
+    if (portAtomicIncrementU32(&contigFailLogged) <= 5)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "contiguous PMA allocation failed: 0x%llx bytes, page size 0x%llx, flags 0x%x, largest free 0x%llx, free 0x%llx, evict cb %u, %llu us, helper calls %u status 0x%x, scrub wait %u free frames %llu->%llu, retried without eviction %u\n",
+                  bytes, pageSize, flags, largestFree, freeBytes, bEvictCb,
+                  failNs / 1000, trace.helper_calls, trace.helper_status,
+                  trace.scrub_waited, trace.free_frames_before_scrub,
+                  trace.free_frames_after_scrub, trace.scrub_retired);
+    }
+
+    return status;
 }
 
 NV_STATUS

@@ -1516,6 +1516,177 @@ void NV_API_CALL os_vram_pressure_get(NvU32 event, NvU64 *count, NvU64 *bytes,
 }
 
 /*
+ * Failed contiguous PMA allocations (nv-vram-pressure.h). Updated without
+ * locks; the minimum and maximum use a compare-and-exchange loop.
+ */
+static atomic64_t nv_pma_cf_count;
+static atomic64_t nv_pma_cf_last_ns;
+static atomic64_t nv_pma_cf_last_bytes;
+static atomic64_t nv_pma_cf_max_bytes;
+static atomic64_t nv_pma_cf_last_page_size;
+static atomic64_t nv_pma_cf_last_flags;
+static atomic64_t nv_pma_cf_last_largest_free;
+static atomic64_t nv_pma_cf_min_largest_free = ATOMIC64_INIT(-1);
+static atomic64_t nv_pma_cf_last_free_bytes;
+static atomic64_t nv_pma_cf_evict_cb;
+static atomic64_t nv_pma_cf_largest_fits;
+static atomic64_t nv_pma_cf_total_fits;
+static atomic64_t nv_pma_cf_frag_fail;
+static atomic64_t nv_pma_cf_fail_ns_total;
+static atomic64_t nv_pma_cf_fail_ns_max;
+static atomic64_t nv_pma_cf_last_fail_ns;
+static atomic64_t nv_pma_nomem_ns_total;
+static atomic64_t nv_pma_nomem_ns_max;
+static atomic64_t nv_pma_evict_attempts;
+static atomic64_t nv_pma_evict_success;
+static atomic64_t nv_pma_evict_ns_total;
+static atomic64_t nv_pma_evict_ns_max;
+static atomic64_t nv_pma_evict_helper[NV_PMA_EVICT_HELPER_EVENT_COUNT];
+static atomic64_t nv_pma_cf_fail_no_helper;
+static atomic64_t nv_pma_cf_fail_helper_failed;
+static atomic64_t nv_pma_cf_fail_scrub_retired;
+static atomic64_t nv_pma_cf_last_helper_calls;
+static atomic64_t nv_pma_cf_last_helper_status;
+static atomic64_t nv_pma_cf_last_scrub_waited;
+static atomic64_t nv_pma_cf_last_free_before_scrub;
+static atomic64_t nv_pma_cf_last_free_after_scrub;
+static atomic64_t nv_pma_cf_last_scrub_retired;
+
+static void nv_atomic64_max(atomic64_t *v, NvU64 val)
+{
+    NvU64 old = atomic64_read(v);
+
+    while (val > old)
+    {
+        NvU64 cur = atomic64_cmpxchg(v, old, val);
+        if (cur == old)
+            break;
+        old = cur;
+    }
+}
+
+static void nv_atomic64_min(atomic64_t *v, NvU64 val)
+{
+    NvU64 old = atomic64_read(v);
+
+    while (val < old)
+    {
+        NvU64 cur = atomic64_cmpxchg(v, old, val);
+        if (cur == old)
+            break;
+        old = cur;
+    }
+}
+
+void NV_API_CALL os_pma_contig_fail_event(NvU64 bytes, NvU64 page_size,
+                                          NvU32 flags, NvU64 largest_free,
+                                          NvU64 free_bytes, NvBool evict_cb,
+                                          NvU64 fail_ns)
+{
+    atomic64_set(&nv_pma_cf_last_bytes, bytes);
+    atomic64_set(&nv_pma_cf_last_fail_ns, fail_ns);
+    atomic64_add(fail_ns, &nv_pma_cf_fail_ns_total);
+    nv_atomic64_max(&nv_pma_cf_fail_ns_max, fail_ns);
+    if (free_bytes >= bytes)
+    {
+        atomic64_inc(&nv_pma_cf_total_fits);
+        if (largest_free < bytes)
+            atomic64_inc(&nv_pma_cf_frag_fail);
+    }
+    atomic64_set(&nv_pma_cf_last_page_size, page_size);
+    atomic64_set(&nv_pma_cf_last_flags, flags);
+    atomic64_set(&nv_pma_cf_last_largest_free, largest_free);
+    atomic64_set(&nv_pma_cf_last_free_bytes, free_bytes);
+    nv_atomic64_max(&nv_pma_cf_max_bytes, bytes);
+    nv_atomic64_min(&nv_pma_cf_min_largest_free, largest_free);
+    if (evict_cb)
+        atomic64_inc(&nv_pma_cf_evict_cb);
+    if (largest_free >= bytes)
+        atomic64_inc(&nv_pma_cf_largest_fits);
+    atomic64_set(&nv_pma_cf_last_ns, ktime_get_ns());
+    atomic64_inc(&nv_pma_cf_count);
+}
+
+void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
+{
+    NvU64 min_largest_free = atomic64_read(&nv_pma_cf_min_largest_free);
+
+    stats->count             = atomic64_read(&nv_pma_cf_count);
+    stats->last_ns           = atomic64_read(&nv_pma_cf_last_ns);
+    stats->last_bytes        = atomic64_read(&nv_pma_cf_last_bytes);
+    stats->max_bytes         = atomic64_read(&nv_pma_cf_max_bytes);
+    stats->last_page_size    = atomic64_read(&nv_pma_cf_last_page_size);
+    stats->last_flags        = atomic64_read(&nv_pma_cf_last_flags);
+    stats->last_largest_free = atomic64_read(&nv_pma_cf_last_largest_free);
+    stats->min_largest_free  = (min_largest_free == (NvU64)-1) ? 0 : min_largest_free;
+    stats->last_free_bytes   = atomic64_read(&nv_pma_cf_last_free_bytes);
+    stats->evict_cb          = atomic64_read(&nv_pma_cf_evict_cb);
+    stats->largest_fits      = atomic64_read(&nv_pma_cf_largest_fits);
+    stats->total_fits        = atomic64_read(&nv_pma_cf_total_fits);
+    stats->frag_fail         = atomic64_read(&nv_pma_cf_frag_fail);
+    stats->fail_ns_total     = atomic64_read(&nv_pma_cf_fail_ns_total);
+    stats->fail_ns_max       = atomic64_read(&nv_pma_cf_fail_ns_max);
+    stats->last_fail_ns      = atomic64_read(&nv_pma_cf_last_fail_ns);
+    stats->nomem_ns_total    = atomic64_read(&nv_pma_nomem_ns_total);
+    stats->nomem_ns_max      = atomic64_read(&nv_pma_nomem_ns_max);
+    stats->evict_attempts    = atomic64_read(&nv_pma_evict_attempts);
+    stats->evict_success     = atomic64_read(&nv_pma_evict_success);
+    stats->evict_ns_total    = atomic64_read(&nv_pma_evict_ns_total);
+    stats->evict_ns_max      = atomic64_read(&nv_pma_evict_ns_max);
+    stats->contig_entries    = atomic64_read(&nv_pma_evict_helper[NV_PMA_EVICT_CONTIG_ENTRY]);
+    stats->contig_cb_calls   = atomic64_read(&nv_pma_evict_helper[NV_PMA_EVICT_CONTIG_CB]);
+    stats->pages_entries     = atomic64_read(&nv_pma_evict_helper[NV_PMA_EVICT_PAGES_ENTRY]);
+    stats->pages_cb_calls    = atomic64_read(&nv_pma_evict_helper[NV_PMA_EVICT_PAGES_CB]);
+    stats->fail_no_helper    = atomic64_read(&nv_pma_cf_fail_no_helper);
+    stats->fail_helper_failed = atomic64_read(&nv_pma_cf_fail_helper_failed);
+    stats->fail_scrub_retired = atomic64_read(&nv_pma_cf_fail_scrub_retired);
+    stats->last_helper_calls = atomic64_read(&nv_pma_cf_last_helper_calls);
+    stats->last_helper_status = atomic64_read(&nv_pma_cf_last_helper_status);
+    stats->last_scrub_waited = atomic64_read(&nv_pma_cf_last_scrub_waited);
+    stats->last_free_frames_before_scrub = atomic64_read(&nv_pma_cf_last_free_before_scrub);
+    stats->last_free_frames_after_scrub = atomic64_read(&nv_pma_cf_last_free_after_scrub);
+    stats->last_scrub_retired = atomic64_read(&nv_pma_cf_last_scrub_retired);
+}
+
+void NV_API_CALL os_pma_nomem_event(NvU64 fail_ns)
+{
+    atomic64_add(fail_ns, &nv_pma_nomem_ns_total);
+    nv_atomic64_max(&nv_pma_nomem_ns_max, fail_ns);
+}
+
+void NV_API_CALL os_pma_evict_event(NvU64 evict_ns, NvBool success)
+{
+    atomic64_inc(&nv_pma_evict_attempts);
+    if (success)
+        atomic64_inc(&nv_pma_evict_success);
+    atomic64_add(evict_ns, &nv_pma_evict_ns_total);
+    nv_atomic64_max(&nv_pma_evict_ns_max, evict_ns);
+}
+
+void NV_API_CALL os_pma_evict_helper_event(NvU32 event)
+{
+    if (event < NV_PMA_EVICT_HELPER_EVENT_COUNT)
+        atomic64_inc(&nv_pma_evict_helper[event]);
+}
+
+void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace)
+{
+    if (trace->helper_calls == 0)
+        atomic64_inc(&nv_pma_cf_fail_no_helper);
+    else if (trace->helper_status != 0)
+        atomic64_inc(&nv_pma_cf_fail_helper_failed);
+    if (trace->scrub_retired)
+        atomic64_inc(&nv_pma_cf_fail_scrub_retired);
+
+    atomic64_set(&nv_pma_cf_last_helper_calls, trace->helper_calls);
+    atomic64_set(&nv_pma_cf_last_helper_status, trace->helper_status);
+    atomic64_set(&nv_pma_cf_last_scrub_waited, trace->scrub_waited);
+    atomic64_set(&nv_pma_cf_last_free_before_scrub, trace->free_frames_before_scrub);
+    atomic64_set(&nv_pma_cf_last_free_after_scrub, trace->free_frames_after_scrub);
+    atomic64_set(&nv_pma_cf_last_scrub_retired, trace->scrub_retired);
+}
+
+/*
  * Fix hit counters (nv-fix-hits.h), read by /proc/driver/nvidia/fix_hits.
  * Updated without locks like the video memory pressure counters above; the
  * paths are rare, so plain atomics are cheap enough.

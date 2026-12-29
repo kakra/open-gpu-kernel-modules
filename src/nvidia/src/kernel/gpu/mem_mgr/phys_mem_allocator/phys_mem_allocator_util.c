@@ -27,6 +27,7 @@
 #include "gpu/mem_mgr/mem_scrub.h"
 #include "utils/nvprintf.h"
 #include "utils/nvassert.h"
+#include "nv-vram-pressure.h"
 
 #if !defined(SRT_BUILD)
 // These files are not found on SRT builds
@@ -440,6 +441,8 @@ _pmaEvictContiguous
     NvU64 frameEvictionsInProcess = pPma->pMapInfo->pmaMapGetEvictingFrames(pMap);
     NvBool pmaNumaEnabled = pPma->bNuma;
 
+    os_pma_evict_helper_event(NV_PMA_EVICT_CONTIG_ENTRY);
+
     evictSize = evictEnd - evictStart + 1;
     numFramesToEvict = evictSize >> PMA_PAGE_SHIFT;
     frameEvictionsInProcess += numFramesToEvict;
@@ -455,6 +458,7 @@ _pmaEvictContiguous
         PSCRUB_NODE pPmaScrubList = NULL;
         portSyncMutexRelease(pPma->pAllocLock);
 
+        os_pma_evict_helper_event(NV_PMA_EVICT_CONTIG_CB);
         status = pPma->evictRangeCb(pPma->evictCtxPtr, evictStart, evictEnd, prot);
 
         portSyncMutexAcquire(pPma->pAllocLock);
@@ -506,6 +510,7 @@ scrub_exit:
     }
     else
     {
+        os_pma_evict_helper_event(NV_PMA_EVICT_CONTIG_CB);
         status = pPma->evictRangeCb(pPma->evictCtxPtr, evictStart, evictEnd, prot);
         NV_PRINTF(LEVEL_INFO, "evictRangeCb returned with status %llx\n", (NvU64)status);
     }
@@ -559,6 +564,8 @@ _pmaEvictPages
     NvU64 frameEvictionsInProcess = pPma->pMapInfo->pmaMapGetEvictingFrames(pMap);
     NvBool pmaNumaEnabled = pPma->bNuma;
 
+    os_pma_evict_helper_event(NV_PMA_EVICT_PAGES_ENTRY);
+
     frameEvictionsInProcess += numFramesToEvict;
     pPma->pMapInfo->pmaMapSetEvictingFrames(pMap, frameEvictionsInProcess);
 
@@ -579,6 +586,7 @@ _pmaEvictPages
         NvU64 count = 0;
 
         portSyncMutexRelease(pPma->pAllocLock);
+        os_pma_evict_helper_event(NV_PMA_EVICT_PAGES_CB);
         status = pPma->evictPagesCb(pPma->evictCtxPtr, pageSize, evictPages,
                             (NvU32)evictPageCount, physBegin, physEnd, prot);
         portSyncMutexAcquire(pPma->pAllocLock);
@@ -637,6 +645,7 @@ scrub_exit:
     }
     else
     {
+        os_pma_evict_helper_event(NV_PMA_EVICT_PAGES_CB);
         status = pPma->evictPagesCb(pPma->evictCtxPtr, pageSize, evictPages,
                                 (NvU32)evictPageCount, physBegin, physEnd, prot);
         NV_PRINTF(LEVEL_INFO, "evictPagesCb returned with status %llx\n", (NvU64)status);

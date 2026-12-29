@@ -269,6 +269,8 @@ static const char * const nv_vram_pressure_names[NV_VRAM_PRESSURE_EVENT_COUNT] =
     [NV_VRAM_PRESSURE_SYSMEM_ARENA]        = "sysmem_arena",
     [NV_VRAM_PRESSURE_SYSMEM_ARENA_BLOCK]  = "sysmem_arena_block",
     [NV_VRAM_PRESSURE_SYSMEM_ARENA_FALLBACK] = "sysmem_arena_fallback",
+    [NV_VRAM_PRESSURE_PMA_ALLOC_FAIL]      = "pma_alloc_fail",
+    [NV_VRAM_PRESSURE_PMA_CONTIG_FAIL]     = "pma_contig_fail",
 };
 
 static int
@@ -294,6 +296,76 @@ nv_procfs_read_vram_pressure(
 }
 
 NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
+
+/*
+ * Diagnostic: details of the failed contiguous PMA video memory allocations.
+ * largest_free is the largest free run over all PMA regions, sampled right
+ * after the failure; largest_fits counts the failures where that run was at
+ * least as large as the request, so placement (range, alignment, region)
+ * rather than fragmentation refused them; total_fits counts those with
+ * enough free memory in total, frag_fail those of them without a run large
+ * enough. The *_ns fields are durations: of the failed contiguous
+ * allocations, of all failures for lack of memory (nomem_*), and of the
+ * eviction attempts inside the allocator, failed or not (evict_*).
+ * contig_* and pages_* count the entries into the two eviction helpers and the
+ * eviction callbacks they called. For each failed contiguous allocation,
+ * fail_no_helper counts those that called no helper, fail_helper_failed
+ * those whose last helper call failed, and fail_scrub_retired those that
+ * waited for the scrubber and retried with eviction turned off. The last_*
+ * fields below describe the last such failure: the free frames (64 KiB)
+ * before and after its first wait for the scrubber, 0 without a wait.
+ */
+static int
+nv_procfs_read_pma_contig_fail(
+    struct seq_file *s,
+    void *v
+)
+{
+    nv_pma_contig_fail_t st;
+
+    os_pma_contig_fail_get(&st);
+
+    seq_printf(s, "now_ns %llu\n", ktime_get_ns());
+    seq_printf(s, "count %llu\n", st.count);
+    seq_printf(s, "last_ns %llu\n", st.last_ns);
+    seq_printf(s, "last_bytes %llu\n", st.last_bytes);
+    seq_printf(s, "max_bytes %llu\n", st.max_bytes);
+    seq_printf(s, "last_page_size %llu\n", st.last_page_size);
+    seq_printf(s, "last_flags 0x%llx\n", st.last_flags);
+    seq_printf(s, "last_largest_free %llu\n", st.last_largest_free);
+    seq_printf(s, "min_largest_free %llu\n", st.min_largest_free);
+    seq_printf(s, "last_free_bytes %llu\n", st.last_free_bytes);
+    seq_printf(s, "evict_cb %llu\n", st.evict_cb);
+    seq_printf(s, "largest_fits %llu\n", st.largest_fits);
+    seq_printf(s, "total_fits %llu\n", st.total_fits);
+    seq_printf(s, "frag_fail %llu\n", st.frag_fail);
+    seq_printf(s, "fail_ns_total %llu\n", st.fail_ns_total);
+    seq_printf(s, "fail_ns_max %llu\n", st.fail_ns_max);
+    seq_printf(s, "last_fail_ns %llu\n", st.last_fail_ns);
+    seq_printf(s, "nomem_ns_total %llu\n", st.nomem_ns_total);
+    seq_printf(s, "nomem_ns_max %llu\n", st.nomem_ns_max);
+    seq_printf(s, "evict_attempts %llu\n", st.evict_attempts);
+    seq_printf(s, "evict_success %llu\n", st.evict_success);
+    seq_printf(s, "evict_ns_total %llu\n", st.evict_ns_total);
+    seq_printf(s, "evict_ns_max %llu\n", st.evict_ns_max);
+    seq_printf(s, "contig_entries %llu\n", st.contig_entries);
+    seq_printf(s, "contig_cb_calls %llu\n", st.contig_cb_calls);
+    seq_printf(s, "pages_entries %llu\n", st.pages_entries);
+    seq_printf(s, "pages_cb_calls %llu\n", st.pages_cb_calls);
+    seq_printf(s, "fail_no_helper %llu\n", st.fail_no_helper);
+    seq_printf(s, "fail_helper_failed %llu\n", st.fail_helper_failed);
+    seq_printf(s, "fail_scrub_retired %llu\n", st.fail_scrub_retired);
+    seq_printf(s, "last_helper_calls %llu\n", st.last_helper_calls);
+    seq_printf(s, "last_helper_status 0x%llx\n", st.last_helper_status);
+    seq_printf(s, "last_scrub_waited %llu\n", st.last_scrub_waited);
+    seq_printf(s, "last_free_frames_before_scrub %llu\n", st.last_free_frames_before_scrub);
+    seq_printf(s, "last_free_frames_after_scrub %llu\n", st.last_free_frames_after_scrub);
+    seq_printf(s, "last_scrub_retired %llu\n", st.last_scrub_retired);
+
+    return 0;
+}
+
+NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(pma_contig_fail);
 
 static int
 nv_procfs_read_sysmem(
@@ -1544,6 +1616,10 @@ int nv_procfs_init(void)
         goto failed;
 
     entry = NV_CREATE_PROC_FILE("fix_hits", proc_nvidia, fix_hits, NULL);
+    if (!entry)
+        goto failed;
+
+    entry = NV_CREATE_PROC_FILE("pma_contig_fail", proc_nvidia, pma_contig_fail, NULL);
     if (!entry)
         goto failed;
 
