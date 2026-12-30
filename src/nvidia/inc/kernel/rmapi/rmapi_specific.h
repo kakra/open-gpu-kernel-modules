@@ -71,14 +71,16 @@ NvBool rmapiRmControlCanBeBypassLock(NvU32 cmd);
  * @param[inout] pDmaOffset        Start VA of the partial unmap range
  * @param[inout] pUnmapSize        Size of the partial unmap range
  *
- * @return NV_TRUE if the range was updated, NV_FALSE otherwise.
+ * @return NV_OK for aligned, unchanged or inapplicable ranges,
+ *         NV_ERR_INVALID_ARGUMENT for invalid inputs, or NV_ERR_INVALID_STATE
+ *         if the local DMA record is missing or differs from the RS range.
  */
-NvBool virtmemAlignPartialUnmapRange(RsResource *pMapperResource,
-                                     RsResource *pMappableResource,
-                                     NvU64 mapLo,
-                                     NvU64 mapSize,
-                                     NvU64 *pDmaOffset,
-                                     NvU64 *pUnmapSize);
+NV_STATUS virtmemAlignPartialUnmapRange(RsResource *pMapperResource,
+                                        RsResource *pMappableResource,
+                                        NvU64 mapLo,
+                                        NvU64 mapSize,
+                                        NvU64 *pDmaOffset,
+                                        NvU64 *pUnmapSize);
 
 /**
  * Normalize a full-VirtualMemory unmap whose start address was shifted forward
