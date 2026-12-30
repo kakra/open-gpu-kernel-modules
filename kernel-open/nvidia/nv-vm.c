@@ -454,7 +454,7 @@ static void nv_mem_pool_mod_node_reclaimable(nv_page_pool_t *mem_pool, long delt
     if (delta_compound_pages != 0)
         mod_node_page_state(NODE_DATA(mem_pool->node_id),
                             NR_KERNEL_MISC_RECLAIMABLE,
-                            delta_compound_pages << mem_pool->order);
+                            delta_compound_pages * (1L << mem_pool->order));
 #endif
 }
 
@@ -462,7 +462,7 @@ static void nv_mem_pool_mod_misc_reclaimable(nv_page_pool_t *mem_pool, long delt
 {
     nv_mem_pool_mod_node_reclaimable(mem_pool, delta_compound_pages);
     if (mem_pool->uncached)
-        atomic_long_add(delta_compound_pages << mem_pool->order, &nv_uncached_pool_pages);
+        atomic_long_add(delta_compound_pages * (1L << mem_pool->order), &nv_uncached_pool_pages);
 }
 
 static unsigned long
