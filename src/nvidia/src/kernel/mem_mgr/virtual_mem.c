@@ -1509,7 +1509,10 @@ done:
 
             if (bDmaMappingRegistered)
             {
-                NV_ASSERT_OK(intermapDelDmaMapping(pClient, pVirtualMemory, *pDmaOffset));
+                // Kernel mapping can fail before the caller's relative offset
+                // is updated. Undo registration with the VA used to insert it.
+                NV_ASSERT_OK(intermapDelDmaMapping(pClient, pVirtualMemory,
+                                                  pDmaMappingInfo->DmaOffset));
             }
             else
             {
