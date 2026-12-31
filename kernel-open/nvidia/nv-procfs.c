@@ -617,6 +617,9 @@ NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
 static const char * const nv_pma_cheap_names[NV_PMA_CHEAP_EVENT_COUNT] =
 {
     [NV_PMA_CHEAP_SCRUB2_SKIPPED] = "cheap_scrub2_skipped",
+    [NV_PMA_CHEAP_SCRUB1_SKIPPED_SHORT] = "cheap_scrub1_skipped_short",
+    [NV_PMA_CHEAP_SCRUB1_SKIPPED_IDLE] = "cheap_scrub1_skipped_idle",
+    [NV_PMA_CHEAP_SCRUB_PENDING] = "cheap_scrub_pending",
 };
 
 static int

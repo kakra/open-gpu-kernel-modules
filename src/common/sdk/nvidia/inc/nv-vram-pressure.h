@@ -106,6 +106,19 @@ typedef enum
 {
     /* the wait for the scrubber after the last pass, with no pass after it */
     NV_PMA_CHEAP_SCRUB2_SKIPPED = 0,
+    /*
+     * the first wait for the scrubber, after a pass without eviction: the
+     * free memory, pages being scrubbed included, is short of the request
+     */
+    NV_PMA_CHEAP_SCRUB1_SKIPPED_SHORT,
+    /* ... or the scrubber holds no work */
+    NV_PMA_CHEAP_SCRUB1_SKIPPED_IDLE,
+    /*
+     * A check found the scrubber's list empty while a free had frames
+     * marked as being scrubbed that it had not handed to the scrubber yet,
+     * and did not call the scrubber idle
+     */
+    NV_PMA_CHEAP_SCRUB_PENDING,
     NV_PMA_CHEAP_EVENT_COUNT
 } nv_pma_cheap_event_t;
 

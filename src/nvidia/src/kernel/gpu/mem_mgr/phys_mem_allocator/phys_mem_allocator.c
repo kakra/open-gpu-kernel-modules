@@ -79,6 +79,37 @@ _pmaScanTimed
     *pbScanTimed = NV_TRUE;
 }
 
+//
+// Whether the scrubber holds no work that PMA has not collected yet. Read
+// without the scrubber mutex, as a hint. A free marks its frames as being
+// scrubbed under the PMA lock, but hands them to the scrubber only after
+// releasing it: until then the list does not show them, although a scan
+// already found the frames taken. Such a free counts as work too
+// (scrubSubmitsPending), so that a failure is not blamed on frames that the
+// wait would collect. cheap_scrub_pending counts the checks it kept from
+// calling the scrubber idle.
+//
+static NvBool
+_pmaScrubberIdle
+(
+    PMA *pPma
+)
+{
+    if (pPma->pScrubObj == NULL)
+        return NV_TRUE;
+
+    if (*(volatile NvLength *)&pPma->pScrubObj->scrubListSize != 0)
+        return NV_FALSE;
+
+    if (*(volatile NvU32 *)&pPma->scrubSubmitsPending != 0)
+    {
+        os_pma_cheap_event(NV_PMA_CHEAP_SCRUB_PENDING);
+        return NV_FALSE;
+    }
+
+    return NV_TRUE;
+}
+
 typedef NV_STATUS (*scanFunc)(void *, NvU64, NvU64, NvU64, NvU64, NvU64*, NvU64, NvU64, NvBool, NvU32, NvU64*, NvBool, NvBool);
 
 static void
@@ -1138,9 +1169,44 @@ pmaAllocatePages_retry:
 
         NvU32       scrubIdx = tryAlloc ? 0 : 1;
         NvU64       scrubStartNs;
+        NvU32       skipEvent = NV_PMA_CHEAP_EVENT_COUNT;
+
+        //
+        // The first wait is for the pages that frees handed to the scrubber.
+        // When the pass called no eviction helper, which could have freed
+        // pages itself, the wait cannot help if the free memory, which
+        // counts the pages being scrubbed, is short of the request, or if
+        // the scrubber holds no work. The scrubber list is read without its
+        // mutex, as a hint: work submitted after the read comes from frees
+        // after this allocation's scan, as if they had come after its
+        // failure. A partial allocation still takes what the wait frees, so
+        // only the idle check applies to it. Neither does the prediction for
+        // pages smaller than 2 MiB with a forced 2 MiB alignment: it counts
+        // whole free 2 MiB blocks against the number of small pages, and can
+        // fail a request the scan would place. The prediction is made
+        // again here, without the PMA lock: pages freed since the scan go to
+        // the scrubber and count as free memory, and the wait would collect
+        // them.
+        //
+        if (tryAlloc && (pTrace->helper_calls == 0))
+        {
+            if (!partialFlag &&
+                (_pmaPredictOutOfMemory(pPma, allocationCount, pageSize,
+                                        allocationOptions) == NV_ERR_NO_MEMORY) &&
+                !(alignFlag && (alignment == _PMA_2MB) && (pageSize != _PMA_2MB)))
+                skipEvent = NV_PMA_CHEAP_SCRUB1_SKIPPED_SHORT;
+            else if (_pmaScrubberIdle(pPma))
+                skipEvent = NV_PMA_CHEAP_SCRUB1_SKIPPED_IDLE;
+        }
 
         scrubStartNs = _pmaTimeNs();
-        if (tryAlloc)
+        if (tryAlloc && (skipEvent != NV_PMA_CHEAP_EVENT_COUNT))
+        {
+            os_pma_cheap_event(skipEvent);
+            status = NV_ERR_NO_MEMORY;
+            count = 0;
+        }
+        else if (tryAlloc)
         {
             status = scrubCheckAndWaitForSize(pPma->pScrubObj, numPagesLeftToAllocate,
                                               pageSize, &pPmaScrubList, &count);
@@ -1698,6 +1764,13 @@ pmaFreePages
 
     pPma->pStatsUpdateCb(pPma->pStatsUpdateCtx, pPma->pmaStats.numFreeFrames);
 
+    //
+    // The frames are taken until the scrubber is done with them, but it does
+    // not hold them before the submission below; see _pmaScrubberIdle().
+    //
+    if (bScrubValid && bNeedScrub)
+        portAtomicIncrementU32(&pPma->scrubSubmitsPending);
+
     portSyncSpinlockRelease(pPma->pPmaLock);
 
     // Maybe we need to scrub the page on free
@@ -1722,6 +1795,7 @@ pmaFreePages
         // Free the actual list, although allocated by objscrub
         portMemFree(pPmaScrubList);
 
+        portAtomicDecrementU32(&pPma->scrubSubmitsPending);
         portSyncRwLockReleaseRead(pPma->pScrubberValidLock);
     }
 }

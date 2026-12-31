@@ -135,6 +135,7 @@ struct _PMA
     NvBool                  bScrubOnFree;                       // If "scrub on free" is enabled for this PMA object
     PORT_ATOMIC NvSPtr      scrubberValid;                      // If scrubber object is valid, using atomic variable to prevent races
     OBJMEMSCRUB            *pScrubObj;                          // Object to store the FreeScrub header
+    volatile NvU32          scrubSubmitsPending;                // Frees between marking frames scrubbing and handing them to the scrubber
 
     // NUMA states
     NvBool                  bNuma;                              // If we are allocating for a NUMA system
