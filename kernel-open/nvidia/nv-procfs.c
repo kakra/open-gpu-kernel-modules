@@ -732,6 +732,55 @@ nv_procfs_read_pma_contig_fail(
 
 NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(pma_contig_fail);
 
+/* Rows of pma_latency, in nv_pma_latency_phase_t order. */
+static const char * const nv_pma_latency_names[NV_PMA_LATENCY_PHASES] =
+{
+    [NV_PMA_LATENCY_LOCK_WAIT] = "lock_wait",
+    [NV_PMA_LATENCY_SCAN] = "scan",
+    [NV_PMA_LATENCY_SCRUB_OK] = "scrub_ok",
+    [NV_PMA_LATENCY_SCRUB_FAIL] = "scrub_fail",
+    [NV_PMA_LATENCY_TOTAL_OK] = "total_ok",
+    [NV_PMA_LATENCY_TOTAL_FAIL] = "total_fail",
+};
+
+/*
+ * Latency histograms of the PMA allocations of all GPUs since the module
+ * was loaded (see nv_pma_latency_phase_t): a version line, the upper bounds
+ * of the buckets in ns (the last bucket has none), then one row per phase
+ * with its name and NV_PMA_LATENCY_BUCKETS counts.
+ */
+static int
+nv_procfs_read_pma_latency(
+    struct seq_file *s,
+    void *v
+)
+{
+    static NvU64 counts[NV_PMA_LATENCY_PHASES][NV_PMA_LATENCY_BUCKETS];
+    static DEFINE_MUTEX(lock);
+    unsigned int p, k;
+
+    mutex_lock(&lock);
+    os_pma_latency_get(counts);
+
+    seq_printf(s, "version 1\n");
+    seq_printf(s, "bounds_ns");
+    for (k = 0; k < NV_PMA_LATENCY_BUCKETS - 1; k++)
+        seq_printf(s, " %llu", NV_PMA_LATENCY_BOUND_NS(k));
+    seq_printf(s, "\n");
+    for (p = 0; p < NV_PMA_LATENCY_PHASES; p++)
+    {
+        seq_printf(s, "%s", nv_pma_latency_names[p]);
+        for (k = 0; k < NV_PMA_LATENCY_BUCKETS; k++)
+            seq_printf(s, " %llu", counts[p][k]);
+        seq_printf(s, "\n");
+    }
+    mutex_unlock(&lock);
+
+    return 0;
+}
+
+NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(pma_latency);
+
 static int
 nv_procfs_read_sysmem(
     struct seq_file *s,
@@ -1985,6 +2034,10 @@ int nv_procfs_init(void)
         goto failed;
 
     entry = NV_CREATE_PROC_FILE("pma_contig_fail", proc_nvidia, pma_contig_fail, NULL);
+    if (!entry)
+        goto failed;
+
+    entry = NV_CREATE_PROC_FILE("pma_latency", proc_nvidia, pma_latency, NULL);
     if (!entry)
         goto failed;
 

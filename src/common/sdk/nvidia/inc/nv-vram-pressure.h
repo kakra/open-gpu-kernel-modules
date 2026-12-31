@@ -286,7 +286,35 @@ typedef struct
     NvU32 in_flight;
     /* failed from the negative cache, without a scan */
     NvBool neg_cache_hit;
+    /* took the allocation mutex (lock_wait_ns is valid) */
+    NvBool locked;
+    /* passes whose scan was timed, and waits for the scrubber that ran */
+    NvU32 passes;
+    NvU32 scrub_calls;
 } nv_pma_alloc_trace_t;
+
+/*
+ * Latency histograms of all PMA allocations, in log2 buckets of
+ * NV_PMA_LATENCY_BOUND_NS(0) << k: bucket 0 holds times below 1 us, bucket k
+ * times from 1 us << (k - 1) up to below 1 us << k, the last one 16.384 ms
+ * and more. lock_wait and scan count the allocations that took the mutex or
+ * scanned; scrub_* those that waited for the scrubber; total_* every
+ * allocation that succeeded or failed for lack of memory, the failures from
+ * the negative cache included.
+ */
+#define NV_PMA_LATENCY_BUCKETS 16
+#define NV_PMA_LATENCY_BOUND_NS(k) (1000ULL << (k))
+
+typedef enum
+{
+    NV_PMA_LATENCY_LOCK_WAIT = 0,
+    NV_PMA_LATENCY_SCAN,
+    NV_PMA_LATENCY_SCRUB_OK,
+    NV_PMA_LATENCY_SCRUB_FAIL,
+    NV_PMA_LATENCY_TOTAL_OK,
+    NV_PMA_LATENCY_TOTAL_FAIL,
+    NV_PMA_LATENCY_PHASES
+} nv_pma_latency_phase_t;
 
 /* Count one failed contiguous PMA allocation that took fail_ns. */
 void NV_API_CALL os_pma_contig_fail_event(NvU64 bytes, NvU64 page_size,
@@ -321,5 +349,15 @@ void NV_API_CALL os_pma_vidmem_fail_event(NvU32 attr, NvU32 attr2, NvU32 owner,
 
 /* Read the details of the failed contiguous PMA allocations. */
 void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats);
+
+/*
+ * Add one PMA allocation to the latency histograms: its trace, its whole
+ * time and whether it succeeded (otherwise it failed for lack of memory).
+ */
+void NV_API_CALL os_pma_alloc_latency(const nv_pma_alloc_trace_t *trace,
+                                      NvU64 total_ns, NvBool ok);
+
+/* Read the latency histograms, NV_PMA_LATENCY_PHASES rows. */
+void NV_API_CALL os_pma_latency_get(NvU64 counts[][NV_PMA_LATENCY_BUCKETS]);
 
 #endif /* _NV_VRAM_PRESSURE_H_ */

@@ -76,6 +76,7 @@ _pmaScanTimed
         return;
 
     pTrace->scan_ns[scanIdx] += _pmaTimeNs() - scanStartNs;
+    pTrace->passes++;
     *pbScanTimed = NV_TRUE;
 }
 
@@ -994,6 +995,7 @@ _pmaAllocatePages
         portSyncMutexAcquire(pPma->pAllocLock);
         portSyncRwLockAcquireRead(pPma->pScrubberValidLock);
         pTrace->lock_wait_ns = _pmaTimeNs() - lockStartNs;
+        pTrace->locked = NV_TRUE;
         os_pma_lock_wait_event(pTrace->lock_wait_ns);
         if (portAtomicGetSize(&pPma->scrubberValid) != PMA_SCRUBBER_VALID)
         {
@@ -1406,6 +1408,7 @@ pmaAllocatePages_retry:
         }
         else if (tryAlloc)
         {
+            pTrace->scrub_calls++;
             status = scrubCheckAndWaitForSize(pPma->pScrubObj, numPagesLeftToAllocate,
                                               pageSize, &pPmaScrubList, &count);
         }
@@ -1740,10 +1743,15 @@ pmaAllocatePages
     if (pPma != NULL)
         portAtomicDecrementU32(&pPma->allocInFlight);
 
-    if (status != NV_ERR_NO_MEMORY)
+    if ((status != NV_OK) && (status != NV_ERR_NO_MEMORY))
         return status;
 
     failNs = _pmaTimeNs() - startNs;
+    os_pma_alloc_latency(&trace, failNs, status == NV_OK);
+
+    if (status == NV_OK)
+        return status;
+
     os_pma_nomem_event(failNs);
 
     bytes = (NvU64)allocationCount * pageSize;

@@ -1805,6 +1805,44 @@ void NV_API_CALL os_pma_cheap_event(NvU32 event)
         atomic64_inc(&nv_pma_cheap[event]);
 }
 
+static atomic64_t nv_pma_latency[NV_PMA_LATENCY_PHASES][NV_PMA_LATENCY_BUCKETS];
+
+static void nv_pma_latency_add(unsigned int phase, NvU64 ns)
+{
+    unsigned int k;
+
+    for (k = 0; k < NV_PMA_LATENCY_BUCKETS - 1; k++)
+    {
+        if (ns < NV_PMA_LATENCY_BOUND_NS(k))
+            break;
+    }
+    atomic64_inc(&nv_pma_latency[phase][k]);
+}
+
+void NV_API_CALL os_pma_alloc_latency(const nv_pma_alloc_trace_t *trace,
+                                      NvU64 total_ns, NvBool ok)
+{
+    if (trace->locked)
+        nv_pma_latency_add(NV_PMA_LATENCY_LOCK_WAIT, trace->lock_wait_ns);
+    if (trace->passes != 0)
+        nv_pma_latency_add(NV_PMA_LATENCY_SCAN,
+                           trace->scan_ns[0] + trace->scan_ns[1]);
+    if (trace->scrub_calls != 0)
+        nv_pma_latency_add(ok ? NV_PMA_LATENCY_SCRUB_OK : NV_PMA_LATENCY_SCRUB_FAIL,
+                           trace->scrub_ns[0] + trace->scrub_ns[1]);
+    nv_pma_latency_add(ok ? NV_PMA_LATENCY_TOTAL_OK : NV_PMA_LATENCY_TOTAL_FAIL,
+                       total_ns);
+}
+
+void NV_API_CALL os_pma_latency_get(NvU64 counts[][NV_PMA_LATENCY_BUCKETS])
+{
+    unsigned int p, k;
+
+    for (p = 0; p < NV_PMA_LATENCY_PHASES; p++)
+        for (k = 0; k < NV_PMA_LATENCY_BUCKETS; k++)
+            counts[p][k] = atomic64_read(&nv_pma_latency[p][k]);
+}
+
 void NV_API_CALL os_pma_vidmem_fail_event(NvU32 attr, NvU32 attr2, NvU32 owner,
                                           NvU32 type, NvU32 phys, NvU32 format,
                                           NvBool iso, NvBool plain, NvU64 bytes)
