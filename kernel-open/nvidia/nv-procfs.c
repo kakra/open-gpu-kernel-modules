@@ -606,6 +606,11 @@ NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
  * waited for the scrubber and retried with eviction turned off. The last_*
  * fields below describe the last such failure: the free frames (64 KiB)
  * before and after its first wait for the scrubber, 0 without a wait.
+ * lock_wait_*, scanN_*, scrubN_* and diag_* split the time of the failed
+ * contiguous allocations (see nv_pma_contig_fail_t); alloc_lock_* is the
+ * wait for the allocation mutex of every allocation that took it. vidmem_*
+ * counts the failed contiguous video memory allocations by the physicality,
+ * format, ISO flag and type the client asked for.
  */
 static int
 nv_procfs_read_pma_contig_fail(
@@ -614,6 +619,7 @@ nv_procfs_read_pma_contig_fail(
 )
 {
     nv_pma_contig_fail_t st;
+    unsigned int i;
 
     os_pma_contig_fail_get(&st);
 
@@ -653,6 +659,52 @@ nv_procfs_read_pma_contig_fail(
     seq_printf(s, "last_free_frames_before_scrub %llu\n", st.last_free_frames_before_scrub);
     seq_printf(s, "last_free_frames_after_scrub %llu\n", st.last_free_frames_after_scrub);
     seq_printf(s, "last_scrub_retired %llu\n", st.last_scrub_retired);
+    seq_printf(s, "lock_wait_ns_total %llu\n", st.lock_wait_ns_total);
+    seq_printf(s, "lock_wait_ns_max %llu\n", st.lock_wait_ns_max);
+    seq_printf(s, "scan1_ns_total %llu\n", st.scan1_ns_total);
+    seq_printf(s, "scan1_ns_max %llu\n", st.scan1_ns_max);
+    seq_printf(s, "scrub1_ns_total %llu\n", st.scrub1_ns_total);
+    seq_printf(s, "scrub1_ns_max %llu\n", st.scrub1_ns_max);
+    seq_printf(s, "scrub1_items %llu\n", st.scrub1_items);
+    seq_printf(s, "scan2_ns_total %llu\n", st.scan2_ns_total);
+    seq_printf(s, "scan2_ns_max %llu\n", st.scan2_ns_max);
+    seq_printf(s, "scrub2_ns_total %llu\n", st.scrub2_ns_total);
+    seq_printf(s, "scrub2_ns_max %llu\n", st.scrub2_ns_max);
+    seq_printf(s, "scrub2_items %llu\n", st.scrub2_items);
+    seq_printf(s, "diag_ns_total %llu\n", st.diag_ns_total);
+    seq_printf(s, "diag_ns_max %llu\n", st.diag_ns_max);
+    seq_printf(s, "in_flight_total %llu\n", st.in_flight_total);
+    seq_printf(s, "in_flight_max %llu\n", st.in_flight_max);
+    seq_printf(s, "last_lock_wait_ns %llu\n", st.last_lock_wait_ns);
+    seq_printf(s, "last_scan1_ns %llu\n", st.last_scan1_ns);
+    seq_printf(s, "last_scrub1_ns %llu\n", st.last_scrub1_ns);
+    seq_printf(s, "last_scan2_ns %llu\n", st.last_scan2_ns);
+    seq_printf(s, "last_scrub2_ns %llu\n", st.last_scrub2_ns);
+    seq_printf(s, "last_in_flight %llu\n", st.last_in_flight);
+    seq_printf(s, "alloc_lock_count %llu\n", st.alloc_lock_count);
+    seq_printf(s, "alloc_lock_wait_ns_total %llu\n", st.alloc_lock_wait_ns_total);
+    seq_printf(s, "alloc_lock_wait_ns_max %llu\n", st.alloc_lock_wait_ns_max);
+    seq_printf(s, "vidmem_fail %llu\n", st.vidmem_fail);
+    seq_printf(s, "vidmem_phys_default %llu\n", st.vidmem_phys[0]);
+    seq_printf(s, "vidmem_phys_noncontiguous %llu\n", st.vidmem_phys[1]);
+    seq_printf(s, "vidmem_phys_contiguous %llu\n", st.vidmem_phys[2]);
+    seq_printf(s, "vidmem_phys_allow_noncontiguous %llu\n", st.vidmem_phys[3]);
+    seq_printf(s, "vidmem_format_pitch %llu\n", st.vidmem_format[0]);
+    seq_printf(s, "vidmem_format_swizzled %llu\n", st.vidmem_format[1]);
+    seq_printf(s, "vidmem_format_block_linear %llu\n", st.vidmem_format[2]);
+    seq_printf(s, "vidmem_format_other %llu\n", st.vidmem_format[3]);
+    seq_printf(s, "vidmem_iso %llu\n", st.vidmem_iso);
+    seq_printf(s, "vidmem_plain %llu\n", st.vidmem_plain);
+    for (i = 0; i < NV_PMA_VIDMEM_TYPES; i++)
+    {
+        if (st.vidmem_type[i] != 0)
+            seq_printf(s, "vidmem_type_%u %llu\n", i, st.vidmem_type[i]);
+    }
+    seq_printf(s, "last_vidmem_attr 0x%llx\n", st.last_vidmem_attr);
+    seq_printf(s, "last_vidmem_attr2 0x%llx\n", st.last_vidmem_attr2);
+    seq_printf(s, "last_vidmem_owner 0x%llx\n", st.last_vidmem_owner);
+    seq_printf(s, "last_vidmem_type %llu\n", st.last_vidmem_type);
+    seq_printf(s, "last_vidmem_bytes %llu\n", st.last_vidmem_bytes);
 
     return 0;
 }

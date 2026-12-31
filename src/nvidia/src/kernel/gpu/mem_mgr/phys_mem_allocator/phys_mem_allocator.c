@@ -59,6 +59,26 @@ _pmaTimeNs(void)
     return ns;
 }
 
+//
+// Add the time of one allocation pass to the trace, once per pass: the pass
+// ends either after its scan of all regions or at its exit.
+//
+static void
+_pmaScanTimed
+(
+    nv_pma_alloc_trace_t *pTrace,
+    NvU32                 scanIdx,
+    NvU64                 scanStartNs,
+    NvBool               *pbScanTimed
+)
+{
+    if (*pbScanTimed)
+        return;
+
+    pTrace->scan_ns[scanIdx] += _pmaTimeNs() - scanStartNs;
+    *pbScanTimed = NV_TRUE;
+}
+
 typedef NV_STATUS (*scanFunc)(void *, NvU64, NvU64, NvU64, NvU64, NvU64*, NvU64, NvU64, NvBool, NvU32, NvU64*, NvBool, NvBool);
 
 static void
@@ -651,6 +671,9 @@ _pmaAllocatePages
     NvBool tryEvict = NV_TRUE;
     NvBool tryAlloc = NV_TRUE;
     NvU64 evictStartNs;
+    NvU64 scanStartNs = 0;
+    NvU32 scanIdx = 0;
+    NvBool bScanTimed = NV_TRUE;
 
     if (pPma == NULL || pPages == NULL || allocationCount == 0
         || (pageSize != _PMA_64KB && pageSize != _PMA_128KB && pageSize != _PMA_2MB && pageSize != _PMA_512MB)
@@ -794,8 +817,12 @@ _pmaAllocatePages
 
     if (bScrubOnFree)
     {
+        NvU64 lockStartNs = _pmaTimeNs();
+
         portSyncMutexAcquire(pPma->pAllocLock);
         portSyncRwLockAcquireRead(pPma->pScrubberValidLock);
+        pTrace->lock_wait_ns = _pmaTimeNs() - lockStartNs;
+        os_pma_lock_wait_event(pTrace->lock_wait_ns);
         if (portAtomicGetSize(&pPma->scrubberValid) != PMA_SCRUBBER_VALID)
         {
             NV_PRINTF(LEVEL_WARNING, "PMA object is not valid\n");
@@ -819,6 +846,15 @@ pmaAllocatePages_retry:
                           contigFlag ? "contiguous" : "discontiguous",
                           (NvU64)allocationCount, pageSize, framesPerPage);
 #endif
+
+    //
+    // Time each pass up to its result, including the scrubbed pages it
+    // collects first and the eviction helpers it calls: [0] before the first
+    // wait for the scrubber, [1] after it.
+    //
+    scanIdx = tryAlloc ? 0 : 1;
+    scanStartNs = _pmaTimeNs();
+    bScanTimed = NV_FALSE;
 
     // Check if scrubbing is done before allocating each time before we retry
     if (bScrubOnFree)
@@ -1047,6 +1083,8 @@ pmaAllocatePages_retry:
         }
     }
 
+    _pmaScanTimed(pTrace, scanIdx, scanStartNs, &bScanTimed);
+
     //
     // if scrubbing is active in the background, release lock and spin until it
     // completes, then re-try.
@@ -1098,11 +1136,17 @@ pmaAllocatePages_retry:
             pTrace->free_frames_before_scrub = freeBytes >> PMA_PAGE_SHIFT;
         }
 
+        NvU32       scrubIdx = tryAlloc ? 0 : 1;
+        NvU64       scrubStartNs;
+
+        scrubStartNs = _pmaTimeNs();
         status = scrubCheckAndWaitForSize(pPma->pScrubObj, numPagesLeftToAllocate,
                                           pageSize, &pPmaScrubList, &count);
+        pTrace->scrub_ns[scrubIdx] += _pmaTimeNs() - scrubStartNs;
 
         if (status == NV_OK)
         {
+            pTrace->scrub_items[scrubIdx] += count;
             if (count > 0)
             {
                 _pmaClearScrubBit(pPma, pPmaScrubList, count);
@@ -1298,6 +1342,8 @@ pmaAllocatePages_retry:
     }
 
 normal_exit:
+    _pmaScanTimed(pTrace, scanIdx, scanStartNs, &bScanTimed);
+
     if (blacklistOffFlag)
     {
         for (regionIdx = 0; regionIdx < pPma->regSize; regionIdx++)
@@ -1359,12 +1405,19 @@ pmaAllocatePages
     NvU64 bytes, largestFree, regionBase, largestOffset, freeBytes;
     NvU32 flags;
     NvBool bEvictCb;
-    NvU64 startNs, failNs;
+    NvU64 startNs, failNs, diagStartNs;
     nv_pma_alloc_trace_t trace = { 0 };
+
+    if (pPma != NULL)
+        trace.in_flight = portAtomicIncrementU32(&pPma->allocInFlight) - 1;
 
     startNs = _pmaTimeNs();
     status = _pmaAllocatePages(pPma, allocationCount, pageSize,
                                allocationOptions, pPages, &trace);
+
+    if (pPma != NULL)
+        portAtomicDecrementU32(&pPma->allocInFlight);
+
     if (status != NV_ERR_NO_MEMORY)
         return status;
 
@@ -1381,8 +1434,10 @@ pmaAllocatePages
     os_vram_pressure_event(NV_VRAM_PRESSURE_PMA_CONTIG_FAIL, bytes);
 
     largestOffset = 0;
+    diagStartNs = _pmaTimeNs();
     pmaGetLargestFree(pPma, &largestFree, &regionBase, &largestOffset);
     pmaGetFreeMemory(pPma, &freeBytes);
+    trace.diag_ns = _pmaTimeNs() - diagStartNs;
     bEvictCb = (pPma->evictPagesCb != NULL);
 
     os_pma_contig_fail_event(bytes, pageSize, flags, largestFree, freeBytes,

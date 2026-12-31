@@ -323,6 +323,28 @@ retry_alloc:
         portMemFree(pAllocRequest->pPmaAllocInfo);
         pAllocRequest->pPmaAllocInfo = NULL;
 
+        if (bContig && (status == NV_ERR_NO_MEMORY))
+        {
+            NvU32  phys   = DRF_VAL(OS32, _ATTR, _PHYSICALITY, pAllocData->attr);
+            NvU32  format = DRF_VAL(OS32, _ATTR, _FORMAT, pAllocData->attr);
+            NvBool bIso   = FLD_TEST_DRF(OS32, _ATTR2, _ISO, _YES, pAllocData->attr2);
+
+            //
+            // Record what the client asked for: whether a noncontiguous
+            // retry could take over for requests that do not need
+            // contiguous memory. "plain" is a default-physicality request
+            // that is neither swizzled, nor isochronous, nor a primary
+            // surface or a cursor.
+            //
+            os_pma_vidmem_fail_event(pAllocData->attr, pAllocData->attr2,
+                pAllocData->owner, pAllocData->type, phys, format, bIso,
+                (phys == NVOS32_ATTR_PHYSICALITY_DEFAULT) &&
+                (format != NVOS32_ATTR_FORMAT_SWIZZLED) && !bIso &&
+                (pAllocData->type != NVOS32_TYPE_PRIMARY) &&
+                (pAllocData->type != NVOS32_TYPE_CURSOR),
+                ((NvU64)pageCount) * pageSize);
+        }
+
         if (bContig)
         {
             if (FLD_TEST_DRF(OS32, _ATTR, _PHYSICALITY, _ALLOW_NONCONTIGUOUS, pAllocData->attr) ||

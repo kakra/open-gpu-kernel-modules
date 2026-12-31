@@ -1552,6 +1552,41 @@ static atomic64_t nv_pma_cf_last_free_before_scrub;
 static atomic64_t nv_pma_cf_last_free_after_scrub;
 static atomic64_t nv_pma_cf_last_scrub_retired;
 
+/* Where the time of the failed contiguous allocations goes. */
+enum
+{
+    NV_PMA_CF_T_LOCK_WAIT = 0,
+    NV_PMA_CF_T_SCAN1,
+    NV_PMA_CF_T_SCRUB1,
+    NV_PMA_CF_T_SCAN2,
+    NV_PMA_CF_T_SCRUB2,
+    NV_PMA_CF_T_DIAG,
+    NV_PMA_CF_T_COUNT
+};
+static atomic64_t nv_pma_cf_t_total[NV_PMA_CF_T_COUNT];
+static atomic64_t nv_pma_cf_t_max[NV_PMA_CF_T_COUNT];
+static atomic64_t nv_pma_cf_t_last[NV_PMA_CF_T_COUNT];
+static atomic64_t nv_pma_cf_scrub_items[2];
+static atomic64_t nv_pma_cf_in_flight_total;
+static atomic64_t nv_pma_cf_in_flight_max;
+static atomic64_t nv_pma_cf_last_in_flight;
+static atomic64_t nv_pma_alloc_lock_count;
+static atomic64_t nv_pma_alloc_lock_wait_ns_total;
+static atomic64_t nv_pma_alloc_lock_wait_ns_max;
+
+/* The failed contiguous video memory allocations by their attributes. */
+static atomic64_t nv_pma_vm_fail;
+static atomic64_t nv_pma_vm_phys[4];
+static atomic64_t nv_pma_vm_format[4];
+static atomic64_t nv_pma_vm_iso;
+static atomic64_t nv_pma_vm_plain;
+static atomic64_t nv_pma_vm_type[NV_PMA_VIDMEM_TYPES];
+static atomic64_t nv_pma_vm_last_attr;
+static atomic64_t nv_pma_vm_last_attr2;
+static atomic64_t nv_pma_vm_last_owner;
+static atomic64_t nv_pma_vm_last_type;
+static atomic64_t nv_pma_vm_last_bytes;
+
 static void nv_atomic64_max(atomic64_t *v, NvU64 val)
 {
     NvU64 old = atomic64_read(v);
@@ -1610,6 +1645,7 @@ void NV_API_CALL os_pma_contig_fail_event(NvU64 bytes, NvU64 page_size,
 void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
 {
     NvU64 min_largest_free = atomic64_read(&nv_pma_cf_min_largest_free);
+    unsigned int i;
 
     stats->count             = atomic64_read(&nv_pma_cf_count);
     stats->last_ns           = atomic64_read(&nv_pma_cf_last_ns);
@@ -1646,6 +1682,48 @@ void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
     stats->last_free_frames_before_scrub = atomic64_read(&nv_pma_cf_last_free_before_scrub);
     stats->last_free_frames_after_scrub = atomic64_read(&nv_pma_cf_last_free_after_scrub);
     stats->last_scrub_retired = atomic64_read(&nv_pma_cf_last_scrub_retired);
+
+    stats->lock_wait_ns_total = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_LOCK_WAIT]);
+    stats->lock_wait_ns_max  = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_LOCK_WAIT]);
+    stats->scan1_ns_total    = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_SCAN1]);
+    stats->scan1_ns_max      = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_SCAN1]);
+    stats->scrub1_ns_total   = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_SCRUB1]);
+    stats->scrub1_ns_max     = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_SCRUB1]);
+    stats->scrub1_items      = atomic64_read(&nv_pma_cf_scrub_items[0]);
+    stats->scan2_ns_total    = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_SCAN2]);
+    stats->scan2_ns_max      = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_SCAN2]);
+    stats->scrub2_ns_total   = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_SCRUB2]);
+    stats->scrub2_ns_max     = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_SCRUB2]);
+    stats->scrub2_items      = atomic64_read(&nv_pma_cf_scrub_items[1]);
+    stats->diag_ns_total     = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_DIAG]);
+    stats->diag_ns_max       = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_DIAG]);
+    stats->in_flight_total   = atomic64_read(&nv_pma_cf_in_flight_total);
+    stats->in_flight_max     = atomic64_read(&nv_pma_cf_in_flight_max);
+    stats->last_lock_wait_ns = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_LOCK_WAIT]);
+    stats->last_scan1_ns     = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_SCAN1]);
+    stats->last_scrub1_ns    = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_SCRUB1]);
+    stats->last_scan2_ns     = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_SCAN2]);
+    stats->last_scrub2_ns    = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_SCRUB2]);
+    stats->last_in_flight    = atomic64_read(&nv_pma_cf_last_in_flight);
+    stats->alloc_lock_count  = atomic64_read(&nv_pma_alloc_lock_count);
+    stats->alloc_lock_wait_ns_total = atomic64_read(&nv_pma_alloc_lock_wait_ns_total);
+    stats->alloc_lock_wait_ns_max = atomic64_read(&nv_pma_alloc_lock_wait_ns_max);
+
+    stats->vidmem_fail       = atomic64_read(&nv_pma_vm_fail);
+    for (i = 0; i < 4; i++)
+    {
+        stats->vidmem_phys[i]   = atomic64_read(&nv_pma_vm_phys[i]);
+        stats->vidmem_format[i] = atomic64_read(&nv_pma_vm_format[i]);
+    }
+    stats->vidmem_iso        = atomic64_read(&nv_pma_vm_iso);
+    stats->vidmem_plain      = atomic64_read(&nv_pma_vm_plain);
+    for (i = 0; i < NV_PMA_VIDMEM_TYPES; i++)
+        stats->vidmem_type[i] = atomic64_read(&nv_pma_vm_type[i]);
+    stats->last_vidmem_attr  = atomic64_read(&nv_pma_vm_last_attr);
+    stats->last_vidmem_attr2 = atomic64_read(&nv_pma_vm_last_attr2);
+    stats->last_vidmem_owner = atomic64_read(&nv_pma_vm_last_owner);
+    stats->last_vidmem_type  = atomic64_read(&nv_pma_vm_last_type);
+    stats->last_vidmem_bytes = atomic64_read(&nv_pma_vm_last_bytes);
 }
 
 void NV_API_CALL os_pma_nomem_event(NvU64 fail_ns)
@@ -1669,6 +1747,13 @@ void NV_API_CALL os_pma_evict_helper_event(NvU32 event)
         atomic64_inc(&nv_pma_evict_helper[event]);
 }
 
+static void nv_pma_cf_time(unsigned int which, NvU64 ns)
+{
+    atomic64_add(ns, &nv_pma_cf_t_total[which]);
+    nv_atomic64_max(&nv_pma_cf_t_max[which], ns);
+    atomic64_set(&nv_pma_cf_t_last[which], ns);
+}
+
 void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace)
 {
     if (trace->helper_calls == 0)
@@ -1684,6 +1769,46 @@ void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace)
     atomic64_set(&nv_pma_cf_last_free_before_scrub, trace->free_frames_before_scrub);
     atomic64_set(&nv_pma_cf_last_free_after_scrub, trace->free_frames_after_scrub);
     atomic64_set(&nv_pma_cf_last_scrub_retired, trace->scrub_retired);
+
+    nv_pma_cf_time(NV_PMA_CF_T_LOCK_WAIT, trace->lock_wait_ns);
+    nv_pma_cf_time(NV_PMA_CF_T_SCAN1, trace->scan_ns[0]);
+    nv_pma_cf_time(NV_PMA_CF_T_SCRUB1, trace->scrub_ns[0]);
+    nv_pma_cf_time(NV_PMA_CF_T_SCAN2, trace->scan_ns[1]);
+    nv_pma_cf_time(NV_PMA_CF_T_SCRUB2, trace->scrub_ns[1]);
+    nv_pma_cf_time(NV_PMA_CF_T_DIAG, trace->diag_ns);
+    if (trace->scrub_items[0] != 0)
+        atomic64_inc(&nv_pma_cf_scrub_items[0]);
+    if (trace->scrub_items[1] != 0)
+        atomic64_inc(&nv_pma_cf_scrub_items[1]);
+    atomic64_add(trace->in_flight, &nv_pma_cf_in_flight_total);
+    nv_atomic64_max(&nv_pma_cf_in_flight_max, trace->in_flight);
+    atomic64_set(&nv_pma_cf_last_in_flight, trace->in_flight);
+}
+
+void NV_API_CALL os_pma_lock_wait_event(NvU64 wait_ns)
+{
+    atomic64_inc(&nv_pma_alloc_lock_count);
+    atomic64_add(wait_ns, &nv_pma_alloc_lock_wait_ns_total);
+    nv_atomic64_max(&nv_pma_alloc_lock_wait_ns_max, wait_ns);
+}
+
+void NV_API_CALL os_pma_vidmem_fail_event(NvU32 attr, NvU32 attr2, NvU32 owner,
+                                          NvU32 type, NvU32 phys, NvU32 format,
+                                          NvBool iso, NvBool plain, NvU64 bytes)
+{
+    atomic64_inc(&nv_pma_vm_fail);
+    atomic64_inc(&nv_pma_vm_phys[phys & 3]);
+    atomic64_inc(&nv_pma_vm_format[format & 3]);
+    if (iso)
+        atomic64_inc(&nv_pma_vm_iso);
+    if (plain)
+        atomic64_inc(&nv_pma_vm_plain);
+    atomic64_inc(&nv_pma_vm_type[min_t(NvU32, type, NV_PMA_VIDMEM_TYPES - 1)]);
+    atomic64_set(&nv_pma_vm_last_attr, attr);
+    atomic64_set(&nv_pma_vm_last_attr2, attr2);
+    atomic64_set(&nv_pma_vm_last_owner, owner);
+    atomic64_set(&nv_pma_vm_last_type, type);
+    atomic64_set(&nv_pma_vm_last_bytes, bytes);
 }
 
 /*

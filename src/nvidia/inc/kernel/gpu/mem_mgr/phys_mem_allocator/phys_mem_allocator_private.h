@@ -153,6 +153,9 @@ struct _PMA
     // RUSD Callback
     pmaUpdateStatsCb_t      pStatsUpdateCb;                     // RUSD update free pages
     void                   *pStatsUpdateCtx;                    // Context for RUSD update
+
+    // Diagnostics
+    volatile NvU32          allocInFlight;                      // Callers inside pmaAllocatePages()
 };
 
 #ifdef __cplusplus

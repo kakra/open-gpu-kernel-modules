@@ -152,6 +152,62 @@ typedef struct
     NvU64 last_free_frames_before_scrub;
     NvU64 last_free_frames_after_scrub;
     NvU64 last_scrub_retired;
+    /*
+     * Where the time of the failed contiguous allocations goes: waiting for
+     * the allocation mutex, the scan before and after the first wait for the
+     * scrubber, the two waits for the scrubber, and the free memory and
+     * largest free run that pmaAllocatePages() reads for these statistics
+     * after the failure (diag_*). scrubN_items counts the waits that
+     * collected finished scrub work. in_flight_* counts the other
+     * allocations inside pmaAllocatePages() when the failed one entered.
+     */
+    NvU64 lock_wait_ns_total;
+    NvU64 lock_wait_ns_max;
+    NvU64 scan1_ns_total;
+    NvU64 scan1_ns_max;
+    NvU64 scrub1_ns_total;
+    NvU64 scrub1_ns_max;
+    NvU64 scrub1_items;
+    NvU64 scan2_ns_total;
+    NvU64 scan2_ns_max;
+    NvU64 scrub2_ns_total;
+    NvU64 scrub2_ns_max;
+    NvU64 scrub2_items;
+    NvU64 diag_ns_total;
+    NvU64 diag_ns_max;
+    NvU64 in_flight_total;
+    NvU64 in_flight_max;
+    NvU64 last_lock_wait_ns;
+    NvU64 last_scan1_ns;
+    NvU64 last_scrub1_ns;
+    NvU64 last_scan2_ns;
+    NvU64 last_scrub2_ns;
+    NvU64 last_in_flight;
+    /* every allocation that took the allocation mutex, failed or not */
+    NvU64 alloc_lock_count;
+    NvU64 alloc_lock_wait_ns_total;
+    NvU64 alloc_lock_wait_ns_max;
+    /*
+     * The failed contiguous video memory allocations (vidmem) by what the
+     * client asked for: NVOS32_ATTR_PHYSICALITY (default, noncontiguous,
+     * contiguous, allow noncontiguous), NVOS32_ATTR_FORMAT (pitch, swizzled,
+     * block linear, other), NVOS32_ATTR2_ISO and NVOS32_TYPE (types above
+     * NV_PMA_VIDMEM_TYPES - 1 count in the last one). vidmem_plain counts
+     * those with default physicality that are neither swizzled, nor ISO,
+     * nor a primary surface or a cursor.
+     */
+    NvU64 vidmem_fail;
+    NvU64 vidmem_phys[4];
+    NvU64 vidmem_format[4];
+    NvU64 vidmem_iso;
+    NvU64 vidmem_plain;
+#define NV_PMA_VIDMEM_TYPES 32
+    NvU64 vidmem_type[NV_PMA_VIDMEM_TYPES];
+    NvU64 last_vidmem_attr;
+    NvU64 last_vidmem_attr2;
+    NvU64 last_vidmem_owner;
+    NvU64 last_vidmem_type;
+    NvU64 last_vidmem_bytes;
 } nv_pma_contig_fail_t;
 
 typedef enum
@@ -171,6 +227,17 @@ typedef struct
     NvBool scrub_retired;
     NvU64 free_frames_before_scrub;
     NvU64 free_frames_after_scrub;
+    /* waiting for the allocation mutex and the scrubber valid lock */
+    NvU64 lock_wait_ns;
+    /* the scans before [0] and after [1] the first wait for the scrubber */
+    NvU64 scan_ns[2];
+    /* the waits for the scrubber after these scans, and the scrub work they collected */
+    NvU64 scrub_ns[2];
+    NvU64 scrub_items[2];
+    /* reading the free memory and the largest free run after the failure */
+    NvU64 diag_ns;
+    /* other allocations inside pmaAllocatePages() at entry */
+    NvU32 in_flight;
 } nv_pma_alloc_trace_t;
 
 /* Count one failed contiguous PMA allocation that took fail_ns. */
@@ -188,6 +255,18 @@ void NV_API_CALL os_pma_evict_event(NvU64 evict_ns, NvBool success);
 void NV_API_CALL os_pma_evict_helper_event(NvU32 event);
 
 void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace);
+
+/* Record how long one PMA allocation waited for the allocation mutex. */
+void NV_API_CALL os_pma_lock_wait_event(NvU64 wait_ns);
+
+/*
+ * Count one failed contiguous video memory allocation by the attributes the
+ * client asked for. phys and format are the NVOS32_ATTR_PHYSICALITY and
+ * NVOS32_ATTR_FORMAT values, plain as described in nv_pma_contig_fail_t.
+ */
+void NV_API_CALL os_pma_vidmem_fail_event(NvU32 attr, NvU32 attr2, NvU32 owner,
+                                          NvU32 type, NvU32 phys, NvU32 format,
+                                          NvBool iso, NvBool plain, NvU64 bytes);
 
 /* Read the details of the failed contiguous PMA allocations. */
 void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats);
