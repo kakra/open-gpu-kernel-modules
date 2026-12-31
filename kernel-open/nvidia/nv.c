@@ -553,9 +553,17 @@ static NvBool nv_defer_free_pages(nv_alloc_t *at)
     return NV_TRUE;
 }
 
+struct workqueue_struct *nv_account_mm_wq;
+
 static void
 nv_module_resources_exit(nv_stack_t *sp)
 {
+    // RM shutdown can also release allocations. Drain producers before the
+    // accounting work they enqueue, including on module init failure.
+    flush_work(&nv_deferred_free_work);
+    destroy_workqueue(nv_account_mm_wq);
+    nv_account_mm_wq = NULL;
+
     nv_kmem_cache_free_stack(sp);
 
     NV_KMEM_CACHE_DESTROY(nvidia_p2p_page_t_cache);
@@ -590,6 +598,10 @@ nv_module_resources_init(nv_stack_t **sp)
     {
         goto exit;
     }
+
+    nv_account_mm_wq = alloc_workqueue("nv_account_mm", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+    if (nv_account_mm_wq == NULL)
+        rc = -ENOMEM;
 
 exit:
     if (rc < 0)

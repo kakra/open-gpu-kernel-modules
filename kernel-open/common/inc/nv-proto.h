@@ -61,6 +61,7 @@ NV_STATUS   nv_alloc_system_pages       (nv_state_t *, nv_alloc_t *);
 void        nv_free_system_pages        (nv_alloc_t *);
 int         nv_init_page_pools          (void);
 void        nv_destroy_page_pools       (void);
+extern struct workqueue_struct *nv_account_mm_wq;
 struct seq_file;
 void        nv_show_sysmem              (struct seq_file *);
 
