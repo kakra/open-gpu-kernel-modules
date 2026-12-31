@@ -1405,6 +1405,19 @@ _gvaspaceInternalFree
         }
 
         btreeEnumStart(0, &pMapNode, pVASBlock->pMapTree);
+
+        //
+        // If the mapping is still there, trying again fails the same way
+        // forever with the RM locks held. Leak the remaining mapping nodes
+        // instead.
+        //
+        if ((NULL != pMapNode) && (pMapNode->keyStart == mapLo))
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Failed to unmap leaked mapping 0x%llx-0x%llx in VA block 0x%llx-0x%llx\n",
+                      mapLo, mapHi, pMemBlock->begin, pMemBlock->end);
+            break;
+        }
     }
 
     // Unpin page tables.
