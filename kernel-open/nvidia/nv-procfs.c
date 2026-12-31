@@ -610,8 +610,15 @@ NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
  * contiguous allocations (see nv_pma_contig_fail_t); alloc_lock_* is the
  * wait for the allocation mutex of every allocation that took it. vidmem_*
  * counts the failed contiguous video memory allocations by the physicality,
- * format, ISO flag and type the client asked for.
+ * format, ISO flag and type the client asked for. cheap_* counts the steps
+ * of failed allocations skipped because they could not change the result.
  */
+/* Names of the nv_pma_cheap_event_t counters, in order. */
+static const char * const nv_pma_cheap_names[NV_PMA_CHEAP_EVENT_COUNT] =
+{
+    [NV_PMA_CHEAP_SCRUB2_SKIPPED] = "cheap_scrub2_skipped",
+};
+
 static int
 nv_procfs_read_pma_contig_fail(
     struct seq_file *s,
@@ -705,6 +712,8 @@ nv_procfs_read_pma_contig_fail(
     seq_printf(s, "last_vidmem_owner 0x%llx\n", st.last_vidmem_owner);
     seq_printf(s, "last_vidmem_type %llu\n", st.last_vidmem_type);
     seq_printf(s, "last_vidmem_bytes %llu\n", st.last_vidmem_bytes);
+    for (i = 0; i < NV_PMA_CHEAP_EVENT_COUNT; i++)
+        seq_printf(s, "%s %llu\n", nv_pma_cheap_names[i], st.cheap[i]);
 
     return 0;
 }

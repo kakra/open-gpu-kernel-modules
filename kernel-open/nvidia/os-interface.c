@@ -1573,6 +1573,7 @@ static atomic64_t nv_pma_cf_last_in_flight;
 static atomic64_t nv_pma_alloc_lock_count;
 static atomic64_t nv_pma_alloc_lock_wait_ns_total;
 static atomic64_t nv_pma_alloc_lock_wait_ns_max;
+static atomic64_t nv_pma_cheap[NV_PMA_CHEAP_EVENT_COUNT];
 
 /* The failed contiguous video memory allocations by their attributes. */
 static atomic64_t nv_pma_vm_fail;
@@ -1708,6 +1709,8 @@ void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
     stats->alloc_lock_count  = atomic64_read(&nv_pma_alloc_lock_count);
     stats->alloc_lock_wait_ns_total = atomic64_read(&nv_pma_alloc_lock_wait_ns_total);
     stats->alloc_lock_wait_ns_max = atomic64_read(&nv_pma_alloc_lock_wait_ns_max);
+    for (i = 0; i < NV_PMA_CHEAP_EVENT_COUNT; i++)
+        stats->cheap[i] = atomic64_read(&nv_pma_cheap[i]);
 
     stats->vidmem_fail       = atomic64_read(&nv_pma_vm_fail);
     for (i = 0; i < 4; i++)
@@ -1790,6 +1793,12 @@ void NV_API_CALL os_pma_lock_wait_event(NvU64 wait_ns)
     atomic64_inc(&nv_pma_alloc_lock_count);
     atomic64_add(wait_ns, &nv_pma_alloc_lock_wait_ns_total);
     nv_atomic64_max(&nv_pma_alloc_lock_wait_ns_max, wait_ns);
+}
+
+void NV_API_CALL os_pma_cheap_event(NvU32 event)
+{
+    if (event < NV_PMA_CHEAP_EVENT_COUNT)
+        atomic64_inc(&nv_pma_cheap[event]);
 }
 
 void NV_API_CALL os_pma_vidmem_fail_event(NvU32 attr, NvU32 attr2, NvU32 owner,

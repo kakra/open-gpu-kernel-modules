@@ -1140,8 +1140,24 @@ pmaAllocatePages_retry:
         NvU64       scrubStartNs;
 
         scrubStartNs = _pmaTimeNs();
-        status = scrubCheckAndWaitForSize(pPma->pScrubObj, numPagesLeftToAllocate,
-                                          pageSize, &pPmaScrubList, &count);
+        if (tryAlloc)
+        {
+            status = scrubCheckAndWaitForSize(pPma->pScrubObj, numPagesLeftToAllocate,
+                                              pageSize, &pPmaScrubList, &count);
+        }
+        else
+        {
+            //
+            // The retry after the first wait has failed and there is no
+            // further one: waiting for the scrubber again cannot change the
+            // result, it only holds the allocation mutex longer while the
+            // other allocations queue behind it. The next allocation collects
+            // the scrubbed pages, before its scan.
+            //
+            os_pma_cheap_event(NV_PMA_CHEAP_SCRUB2_SKIPPED);
+            status = NV_ERR_NO_MEMORY;
+            count = 0;
+        }
         pTrace->scrub_ns[scrubIdx] += _pmaTimeNs() - scrubStartNs;
 
         if (status == NV_OK)

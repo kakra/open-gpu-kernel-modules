@@ -99,6 +99,17 @@ void NV_API_CALL os_vram_pressure_get(NvU32 event, NvU64 *count, NvU64 *bytes,
                                       NvU64 *last_ns);
 
 /*
+ * Failed PMA allocations made cheaper: the steps skipped because they could
+ * not change the result.
+ */
+typedef enum
+{
+    /* the wait for the scrubber after the last pass, with no pass after it */
+    NV_PMA_CHEAP_SCRUB2_SKIPPED = 0,
+    NV_PMA_CHEAP_EVENT_COUNT
+} nv_pma_cheap_event_t;
+
+/*
  * Details of the failed contiguous PMA allocations, read by
  * /proc/driver/nvidia/pma_contig_fail. The last_* fields of one failure are
  * written one by one, so two failures at once can mix them.
@@ -208,6 +219,8 @@ typedef struct
     NvU64 last_vidmem_owner;
     NvU64 last_vidmem_type;
     NvU64 last_vidmem_bytes;
+    /* steps of failed allocations skipped, by nv_pma_cheap_event_t */
+    NvU64 cheap[NV_PMA_CHEAP_EVENT_COUNT];
 } nv_pma_contig_fail_t;
 
 typedef enum
@@ -258,6 +271,9 @@ void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace);
 
 /* Record how long one PMA allocation waited for the allocation mutex. */
 void NV_API_CALL os_pma_lock_wait_event(NvU64 wait_ns);
+
+/* Count one step of a failed PMA allocation skipped (nv_pma_cheap_event_t). */
+void NV_API_CALL os_pma_cheap_event(NvU32 event);
 
 /*
  * Count one failed contiguous video memory allocation by the attributes the
