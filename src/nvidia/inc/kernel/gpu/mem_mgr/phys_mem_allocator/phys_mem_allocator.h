@@ -319,7 +319,7 @@ NV_STATUS pmaRegisterRegion(PMA *pPma, NvU32 id, NvBool bAsyncEccScrub,
  *          minimumSpeed.
  *      PMA_ALLOCATE_SPECIFY_ADDRESS_RANGE
  *          Restrict the allowable physical address range for
- *          allocation to [physBegin, physEnd).
+ *          allocation to [physBegin, physEnd], inclusive.
  *      PMA_ALLOCATE_SPECIFY_REGION_ID
  *          Only service allocations out of 'regionId'.  The
  *          regionId is assigned in pmaRegisterRegion.

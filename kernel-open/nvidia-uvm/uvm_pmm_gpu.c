@@ -2581,7 +2581,9 @@ static NV_STATUS uvm_pmm_gpu_pma_evict_pages(void *void_pmm,
 
         root_chunk = root_chunk_from_chunk(pmm, chunk);
 
-        if (chunk->address < phys_start || chunk->address + UVM_CHUNK_SIZE_MAX > phys_end) {
+        // PMA supplies the inclusive last byte. Check the whole root chunk.
+        if (chunk->address < phys_start || chunk->address > phys_end ||
+            phys_end - chunk->address < UVM_CHUNK_SIZE_MAX - 1) {
             // If the chunk we get is outside of the physical range requested,
             // just give up and return an error.
             //
