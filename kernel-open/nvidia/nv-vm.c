@@ -781,6 +781,10 @@ nv_mem_pool_destroy(nv_page_pool_t *mem_pool)
     NV_STATUS status;
     unsigned long saved_pages_owned;
 
+    // Drain scans before taking the snapshot. Otherwise a scan can debit
+    // clean pages again while we wait for the scrubber without the lock.
+    nv_mem_pool_shrinker_free(mem_pool);
+
     status = os_acquire_mutex(mem_pool->lock);
     WARN_ON(status != NV_OK);
     // Snapshot before freeing: counts dirty + in-flight + clean pages.
@@ -798,8 +802,6 @@ nv_mem_pool_destroy(nv_page_pool_t *mem_pool)
     os_release_mutex(mem_pool->lock);
 
     nv_mem_pool_mod_misc_reclaimable(mem_pool, -(long)saved_pages_owned);
-
-    nv_mem_pool_shrinker_free(mem_pool);
 
     os_free_mutex(mem_pool->lock);
 
@@ -828,7 +830,8 @@ static nv_page_pool_t* nv_mem_pool_init(int node_id, unsigned int order, NvBool 
     if (os_alloc_mutex(&mem_pool->lock))
     {
         nv_printf(NV_DBG_SETUP, "NVRM: %s: failed allocating mutex for worker thread\n", __FUNCTION__);
-        goto failed;
+        NV_KFREE(mem_pool, sizeof(*mem_pool));
+        return NULL;
     }
 
     if (nv_kthread_q_init_on_node(&mem_pool->scrubber_queue, "nv_mem_pool_scrubber_queue", node_id))
