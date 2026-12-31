@@ -119,6 +119,12 @@ typedef enum
      * and did not call the scrubber idle
      */
     NV_PMA_CHEAP_SCRUB_PENDING,
+    /*
+     * the first wait for the scrubber, after a pass without eviction: a
+     * contiguous allocation finds no run even with the pages being
+     * scrubbed counted as free
+     */
+    NV_PMA_CHEAP_SCRUB1_SKIPPED_NORUN,
     /* the retry after the first wait, with no frame freed since the first pass */
     NV_PMA_CHEAP_SCAN2_SKIPPED,
     /* a contiguous allocation failed from the negative cache, without a scan */
@@ -205,6 +211,9 @@ typedef struct
     NvU64 scrub2_items;
     NvU64 diag_ns_total;
     NvU64 diag_ns_max;
+    /* the scans with the pages being scrubbed counted as free, part of scan1 */
+    NvU64 precheck_ns_total;
+    NvU64 precheck_ns_max;
     NvU64 in_flight_total;
     NvU64 in_flight_max;
     NvU64 last_lock_wait_ns;
@@ -268,6 +277,11 @@ typedef struct
     NvU64 scrub_items[2];
     /* reading the free memory and the largest free run after the failure */
     NvU64 diag_ns;
+    /*
+     * scanning again with the pages being scrubbed counted as free, to see
+     * whether the first wait for the scrubber can help; part of scan_ns[0]
+     */
+    NvU64 precheck_ns;
     /* other allocations inside pmaAllocatePages() at entry */
     NvU32 in_flight;
     /* failed from the negative cache, without a scan */

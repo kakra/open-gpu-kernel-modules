@@ -1561,6 +1561,7 @@ enum
     NV_PMA_CF_T_SCAN2,
     NV_PMA_CF_T_SCRUB2,
     NV_PMA_CF_T_DIAG,
+    NV_PMA_CF_T_PRECHECK,
     NV_PMA_CF_T_COUNT
 };
 static atomic64_t nv_pma_cf_t_total[NV_PMA_CF_T_COUNT];
@@ -1698,6 +1699,8 @@ void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
     stats->scrub2_items      = atomic64_read(&nv_pma_cf_scrub_items[1]);
     stats->diag_ns_total     = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_DIAG]);
     stats->diag_ns_max       = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_DIAG]);
+    stats->precheck_ns_total = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_PRECHECK]);
+    stats->precheck_ns_max   = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_PRECHECK]);
     stats->in_flight_total   = atomic64_read(&nv_pma_cf_in_flight_total);
     stats->in_flight_max     = atomic64_read(&nv_pma_cf_in_flight_max);
     stats->last_lock_wait_ns = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_LOCK_WAIT]);
@@ -1779,6 +1782,7 @@ void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace)
     nv_pma_cf_time(NV_PMA_CF_T_SCAN2, trace->scan_ns[1]);
     nv_pma_cf_time(NV_PMA_CF_T_SCRUB2, trace->scrub_ns[1]);
     nv_pma_cf_time(NV_PMA_CF_T_DIAG, trace->diag_ns);
+    nv_pma_cf_time(NV_PMA_CF_T_PRECHECK, trace->precheck_ns);
     if (trace->scrub_items[0] != 0)
         atomic64_inc(&nv_pma_cf_scrub_items[0]);
     if (trace->scrub_items[1] != 0)

@@ -416,6 +416,16 @@ pmaRegmapSetFreeGeneration
     ((PMA_REGMAP *)pMap)->pFreeGeneration = pFreeGeneration;
 }
 
+void
+pmaRegmapSetScanIgnoreMask
+(
+    void  *pMap,
+    NvU32  mask
+)
+{
+    ((PMA_REGMAP *)pMap)->scanIgnoreMask = mask;
+}
+
 void *
 pmaRegmapInit
 (
@@ -1289,7 +1299,8 @@ localized_free_found:
         //
         // Persistent pages may still be evictable, so skip checking for ATTRIB_PERSISTENT here as well.
         //
-        if (((i == MAP_IDX_ALLOC_UNPIN) || (i == MAP_IDX_PERSISTENT)) && bSearchEvictable)
+        if ((((i == MAP_IDX_ALLOC_UNPIN) || (i == MAP_IDX_PERSISTENT)) && bSearchEvictable) ||
+            (pRegmap->scanIgnoreMask & NVBIT(i)))
         {
             continue;
         }
@@ -1452,7 +1463,8 @@ localized_free_found:
         //
         // Persistent pages may still be evictable, so skip checking for ATTRIB_PERSISTENT here as well.
         //
-        if (((i == MAP_IDX_ALLOC_UNPIN) || (i == MAP_IDX_PERSISTENT)) && bSearchEvictable)
+        if ((((i == MAP_IDX_ALLOC_UNPIN) || (i == MAP_IDX_PERSISTENT)) && bSearchEvictable) ||
+            (pRegmap->scanIgnoreMask & NVBIT(i)))
         {
             continue;
         }

@@ -57,6 +57,7 @@ typedef struct pma_regmap
     PMA_STATS *pPmaStats;             /* Point back to the public struct in PMA structure */
     NvBool bProtected;                /* The memory segment tracked by this regmap is protected (VPR/CPR) */
     volatile NvU64 *pFreeGeneration;  /* Bumped when frames may have become available, NULL if unused */
+    NvU32 scanIgnoreMask;             /* Map planes the contiguous scan treats as clear, see below */
 } PMA_REGMAP;
 
 void pmaRegmapPrint(PMA_REGMAP *pMap);
@@ -67,6 +68,15 @@ void pmaRegmapPrint(PMA_REGMAP *pMap);
  * cleared. Allocations and attributes being set leave it alone.
  */
 void pmaRegmapSetFreeGeneration(void *pMap, volatile NvU64 *pFreeGeneration);
+
+/*!
+ * @brief Makes the contiguous scans of the regmap treat the map planes in
+ * mask (NVBIT(MAP_IDX_...)) as clear, to ask whether a run would exist
+ * without them, such as with the pages being scrubbed counted as free. Set
+ * and reset it under the PMA lock, around the scan it is meant for, since
+ * the allocations of the regmap share it. 0 restores the normal scan.
+ */
+void pmaRegmapSetScanIgnoreMask(void *pMap, NvU32 mask);
 
 void pmaRegmapCopyPlanes(PMA_REGMAP *pMap, NvU64 firstFrame, NvU64 numFrames,
                          NvU64 *pBuf, NvU64 planeWords);

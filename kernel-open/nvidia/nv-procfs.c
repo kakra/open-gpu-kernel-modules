@@ -623,6 +623,7 @@ static const char * const nv_pma_cheap_names[NV_PMA_CHEAP_EVENT_COUNT] =
     [NV_PMA_CHEAP_SCRUB1_SKIPPED_SHORT] = "cheap_scrub1_skipped_short",
     [NV_PMA_CHEAP_SCRUB1_SKIPPED_IDLE] = "cheap_scrub1_skipped_idle",
     [NV_PMA_CHEAP_SCRUB_PENDING] = "cheap_scrub_pending",
+    [NV_PMA_CHEAP_SCRUB1_SKIPPED_NORUN] = "cheap_scrub1_skipped_norun",
     [NV_PMA_CHEAP_SCAN2_SKIPPED] = "cheap_scan2_skipped",
     [NV_PMA_CHEAP_NEG_CACHE_HIT] = "cheap_neg_cache_hit",
     [NV_PMA_CHEAP_NEG_CACHE_STORE] = "cheap_neg_cache_store",
@@ -689,6 +690,8 @@ nv_procfs_read_pma_contig_fail(
     seq_printf(s, "scrub2_items %llu\n", st.scrub2_items);
     seq_printf(s, "diag_ns_total %llu\n", st.diag_ns_total);
     seq_printf(s, "diag_ns_max %llu\n", st.diag_ns_max);
+    seq_printf(s, "precheck_ns_total %llu\n", st.precheck_ns_total);
+    seq_printf(s, "precheck_ns_max %llu\n", st.precheck_ns_max);
     seq_printf(s, "in_flight_total %llu\n", st.in_flight_total);
     seq_printf(s, "in_flight_max %llu\n", st.in_flight_max);
     seq_printf(s, "last_lock_wait_ns %llu\n", st.last_lock_wait_ns);

@@ -821,6 +821,7 @@ _pmaAllocatePages
     NvU64 scanGen = 0;
     NvBool bScanEvict = NV_FALSE;
     NvBool bPredicted = NV_FALSE;
+    NvBool bScrubNoRun = NV_FALSE;
     NvBool bNegCache = NV_FALSE;
 
     if (pPma == NULL || pPages == NULL || allocationCount == 0
@@ -1033,6 +1034,12 @@ pmaAllocatePages_retry:
     //
     bScanEvict = tryEvict;
 
+    //
+    // Whether every region this pass failed in has no run even with the
+    // pages being scrubbed counted as free (see the scan loop).
+    //
+    bScrubNoRun = NV_TRUE;
+
     // Check if scrubbing is done before allocating each time before we retry
     if (bScrubOnFree)
     {
@@ -1129,6 +1136,45 @@ pmaAllocatePages_retry:
             // Contiguous allocations are all or nothing
             NV_ASSERT(numPagesAllocatedThisTime == 0 ||
                       numPagesAllocatedThisTime == numPagesLeftToAllocate);
+        }
+
+        //
+        // A contiguous allocation that failed here waits for the scrubber
+        // next. That only helps if the pages being scrubbed complete a run,
+        // so scan the region again with them counted as free, still under
+        // the PMA lock and with the same range, alignment and eviction as
+        // the scan above. Any result other than no memory, or a region not
+        // checked, keeps the wait, and so does a free after the PMA lock is
+        // released (the free generation changed): the pages it hands to the
+        // scrubber are not in the check. A discontiguous allocation takes
+        // any page the wait frees, so it is not checked.
+        //
+        if ((status == NV_ERR_NO_MEMORY) && bScrubNoRun)
+        {
+            if (contigFlag && !partialFlag && bScrubOnFree && tryAlloc &&
+                !_pmaScrubberIdle(pPma))
+            {
+                NvU64 precheckStartNs = _pmaTimeNs();
+                NvU64 precheckBase = 0;
+                NvU64 precheckPages = 0;
+                NV_STATUS precheck;
+
+                pmaRegmapSetScanIgnoreMask(pMap, ATTRIB_SCRUBBING);
+                precheck = (*useFunc)(pMap, addrBase, rangeStart, rangeEnd,
+                                      numPagesLeftToAllocate, &precheckBase,
+                                      pageSize, alignment, localizedFlag,
+                                      localizedUgpuNum, &precheckPages,
+                                      !tryEvict, reverseFlag);
+                pmaRegmapSetScanIgnoreMask(pMap, 0);
+                pTrace->precheck_ns += _pmaTimeNs() - precheckStartNs;
+
+                if (precheck != NV_ERR_NO_MEMORY)
+                    bScrubNoRun = NV_FALSE;
+            }
+            else
+            {
+                bScrubNoRun = NV_FALSE;
+            }
         }
 
         //
@@ -1346,6 +1392,9 @@ pmaAllocatePages_retry:
                 skipEvent = NV_PMA_CHEAP_SCRUB1_SKIPPED_SHORT;
             else if (_pmaScrubberIdle(pPma))
                 skipEvent = NV_PMA_CHEAP_SCRUB1_SKIPPED_IDLE;
+            else if (contigFlag && !partialFlag && bScrubNoRun &&
+                     (*(volatile NvU64 *)&pPma->freeGeneration == scanGen))
+                skipEvent = NV_PMA_CHEAP_SCRUB1_SKIPPED_NORUN;
         }
 
         scrubStartNs = _pmaTimeNs();
