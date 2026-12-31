@@ -726,6 +726,12 @@ nv_procfs_read_pma_contig_fail(
     seq_printf(s, "last_vidmem_bytes %llu\n", st.last_vidmem_bytes);
     for (i = 0; i < NV_PMA_CHEAP_EVENT_COUNT; i++)
         seq_printf(s, "%s %llu\n", nv_pma_cheap_names[i], st.cheap[i]);
+    seq_printf(s, "from_top %llu\n", st.from_top);
+    seq_printf(s, "from_top_fail %llu\n", st.from_top_fail);
+    seq_printf(s, "from_top_skip_unpinned %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_UNPINNED]);
+    seq_printf(s, "from_top_skip_persist %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PERSIST]);
+    seq_printf(s, "from_top_skip_partial %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PARTIAL]);
+    seq_printf(s, "from_top_skip_placement %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PLACEMENT]);
 
     return 0;
 }

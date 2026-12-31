@@ -135,6 +135,22 @@ typedef enum
 } nv_pma_cheap_event_t;
 
 /*
+ * Why nv_pma_large_from_top left a large contiguous allocation at the
+ * bottom of the region: unpinned (UVM), persistent as asked for by the
+ * allocation, partial results allowed, or a placement of its own (a
+ * direction, an address range, a region, a minimum speed, localized or
+ * protected memory, the blacklist off).
+ */
+typedef enum
+{
+    NV_PMA_FROM_TOP_SKIP_UNPINNED = 0,
+    NV_PMA_FROM_TOP_SKIP_PERSIST,
+    NV_PMA_FROM_TOP_SKIP_PARTIAL,
+    NV_PMA_FROM_TOP_SKIP_PLACEMENT,
+    NV_PMA_FROM_TOP_SKIP_COUNT
+} nv_pma_from_top_skip_t;
+
+/*
  * Details of the failed contiguous PMA allocations, read by
  * /proc/driver/nvidia/pma_contig_fail. The last_* fields of one failure are
  * written one by one, so two failures at once can mix them.
@@ -249,6 +265,17 @@ typedef struct
     NvU64 last_vidmem_bytes;
     /* steps of failed allocations skipped, by nv_pma_cheap_event_t */
     NvU64 cheap[NV_PMA_CHEAP_EVENT_COUNT];
+    /*
+     * large contiguous allocations placed from the top of the region
+     * (nv_pma_large_from_top), and those of them that failed
+     */
+    NvU64 from_top;
+    NvU64 from_top_fail;
+    /*
+     * large contiguous allocations that nv_pma_large_from_top left at the
+     * bottom, by nv_pma_from_top_skip_t
+     */
+    NvU64 from_top_skip[NV_PMA_FROM_TOP_SKIP_COUNT];
 } nv_pma_contig_fail_t;
 
 typedef enum
@@ -291,6 +318,8 @@ typedef struct
     /* passes whose scan was timed, and waits for the scrubber that ran */
     NvU32 passes;
     NvU32 scrub_calls;
+    /* placed from the top of the region (nv_pma_large_from_top) */
+    NvBool from_top;
 } nv_pma_alloc_trace_t;
 
 /*
@@ -349,6 +378,19 @@ void NV_API_CALL os_pma_vidmem_fail_event(NvU32 attr, NvU32 attr2, NvU32 owner,
 
 /* Read the details of the failed contiguous PMA allocations. */
 void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats);
+
+/*
+ * Whether a contiguous allocation of bytes that leaves its placement to PMA
+ * is placed from the top of the region: the module parameters
+ * nv_pma_large_from_top and nv_pma_large_threshold_kb.
+ */
+NvBool NV_API_CALL os_pma_from_top(NvU64 bytes);
+
+/* Count one allocation placed from the top, and whether it failed. */
+void NV_API_CALL os_pma_from_top_event(NvBool failed);
+
+/* Count one large contiguous allocation left at the bottom, and why. */
+void NV_API_CALL os_pma_from_top_skip_event(NvU32 reason);
 
 /*
  * Add one PMA allocation to the latency histograms: its trace, its whole

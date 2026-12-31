@@ -1564,6 +1564,46 @@ enum
     NV_PMA_CF_T_PRECHECK,
     NV_PMA_CF_T_COUNT
 };
+
+//
+// Placement of large contiguous allocations from the top of the region, to
+// keep the small ones, which PMA places from the bottom, from cutting up the
+// space the large ones need. On by default, so that it holds from the first
+// allocations after the module is loaded; both can be changed at run time.
+//
+static int nv_pma_large_from_top = 1;
+module_param(nv_pma_large_from_top, int, 0644);
+MODULE_PARM_DESC(nv_pma_large_from_top,
+                 "Place contiguous video memory allocations of at least nv_pma_large_threshold_kb from the top of the region (1 = on, default; 0 = off)");
+
+static unsigned int nv_pma_large_threshold_kb = 4096;
+module_param(nv_pma_large_threshold_kb, uint, 0644);
+MODULE_PARM_DESC(nv_pma_large_threshold_kb,
+                 "Smallest contiguous allocation in KiB that nv_pma_large_from_top places from the top (default 4096)");
+
+static atomic64_t nv_pma_from_top;
+static atomic64_t nv_pma_from_top_fail;
+static atomic64_t nv_pma_from_top_skip[NV_PMA_FROM_TOP_SKIP_COUNT];
+
+NvBool NV_API_CALL os_pma_from_top(NvU64 bytes)
+{
+    return (READ_ONCE(nv_pma_large_from_top) != 0) &&
+           (bytes >= ((NvU64)READ_ONCE(nv_pma_large_threshold_kb) << 10));
+}
+
+void NV_API_CALL os_pma_from_top_event(NvBool failed)
+{
+    atomic64_inc(&nv_pma_from_top);
+    if (failed)
+        atomic64_inc(&nv_pma_from_top_fail);
+}
+
+void NV_API_CALL os_pma_from_top_skip_event(NvU32 reason)
+{
+    if (reason < NV_PMA_FROM_TOP_SKIP_COUNT)
+        atomic64_inc(&nv_pma_from_top_skip[reason]);
+}
+
 static atomic64_t nv_pma_cf_t_total[NV_PMA_CF_T_COUNT];
 static atomic64_t nv_pma_cf_t_max[NV_PMA_CF_T_COUNT];
 static atomic64_t nv_pma_cf_t_last[NV_PMA_CF_T_COUNT];
@@ -1701,6 +1741,10 @@ void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
     stats->diag_ns_max       = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_DIAG]);
     stats->precheck_ns_total = atomic64_read(&nv_pma_cf_t_total[NV_PMA_CF_T_PRECHECK]);
     stats->precheck_ns_max   = atomic64_read(&nv_pma_cf_t_max[NV_PMA_CF_T_PRECHECK]);
+    stats->from_top          = atomic64_read(&nv_pma_from_top);
+    stats->from_top_fail     = atomic64_read(&nv_pma_from_top_fail);
+    for (i = 0; i < NV_PMA_FROM_TOP_SKIP_COUNT; i++)
+        stats->from_top_skip[i] = atomic64_read(&nv_pma_from_top_skip[i]);
     stats->in_flight_total   = atomic64_read(&nv_pma_cf_in_flight_total);
     stats->in_flight_max     = atomic64_read(&nv_pma_cf_in_flight_max);
     stats->last_lock_wait_ns = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_LOCK_WAIT]);

@@ -869,6 +869,49 @@ _pmaAllocatePages
     }
 
     //
+    // Large pinned contiguous allocations that leave their placement to PMA
+    // can be placed from the top of each region (nv_pma_large_from_top), so
+    // that the small ones, placed from the bottom, do not cut up the space
+    // they need. Allocations that ask for a direction, an address range, a
+    // region, a speed, localized or protected memory, persistence, partial
+    // results or the blacklist off keep the normal placement, and so do the
+    // unpinned ones of UVM; pma_contig_fail counts them by reason. Only the
+    // persistence the allocation asks for counts, not bForcePersistence:
+    // PreserveVideoMemoryAllocations sets that for every allocation on any
+    // system with suspend notifiers, and where the pages lie does not
+    // matter for saving them on suspend. Only the scan within a region
+    // turns: the order of the regions stays as pmaSelector() chose it.
+    // Whether a run exists does not depend on the direction of the scan,
+    // so the negative cache and the check before the scrubber wait stay
+    // valid.
+    //
+    if (contigFlag && os_pma_from_top((NvU64)allocationCount * pageSize))
+    {
+        NvU32 skip = NV_PMA_FROM_TOP_SKIP_COUNT;
+
+        if (!pinFlag)
+            skip = NV_PMA_FROM_TOP_SKIP_UNPINNED;
+        else if (flags & PMA_ALLOCATE_PERSISTENT)
+            skip = NV_PMA_FROM_TOP_SKIP_PERSIST;
+        else if (partialFlag)
+            skip = NV_PMA_FROM_TOP_SKIP_PARTIAL;
+        else if (reverseFlag || rangeFlag || localizedFlag || blacklistOffFlag ||
+                 (flags & (PMA_ALLOCATE_SPECIFY_REGION_ID | PMA_ALLOCATE_SPECIFY_MINIMUM_SPEED |
+                           PMA_ALLOCATE_PROTECTED_REGION)))
+            skip = NV_PMA_FROM_TOP_SKIP_PLACEMENT;
+
+        if (skip == NV_PMA_FROM_TOP_SKIP_COUNT)
+        {
+            reverseFlag = NV_TRUE;
+            pTrace->from_top = NV_TRUE;
+        }
+        else
+        {
+            os_pma_from_top_skip_event(skip);
+        }
+    }
+
+    //
     // Scrub on free is enabled for this allocation request if the feature is enabled and the
     // caller does not want to skip scrubber.
     // Caller may want to skip scrubber when it knows the memory is zero'ed or when we are
@@ -1748,6 +1791,8 @@ pmaAllocatePages
 
     failNs = _pmaTimeNs() - startNs;
     os_pma_alloc_latency(&trace, failNs, status == NV_OK);
+    if (trace.from_top)
+        os_pma_from_top_event(status != NV_OK);
 
     if (status == NV_OK)
         return status;
