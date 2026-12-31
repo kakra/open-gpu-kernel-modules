@@ -1891,6 +1891,7 @@ static void nv_block_reserve_refill(struct work_struct *work)
         // The next buddy block after a pause
         if (block == NULL && low)
         {
+            os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_LOW, 0);
             WRITE_ONCE(nv_block_reserve_retry_not_before,
                        jiffies + msecs_to_jiffies(NV_BLOCK_RESERVE_RETRY_MIN_MS));
             queue_delayed_work(system_unbound_wq, &nv_block_reserve_work,
@@ -1903,6 +1904,8 @@ static void nv_block_reserve_refill(struct work_struct *work)
             // Teardown clears the target before it cancels the work
             if (READ_ONCE(nv_block_reserve_target) == 0)
                 return;
+
+            os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_FAIL, 0);
 
             if (added || nv_block_reserve_retry_ms == 0)
                 nv_block_reserve_retry_ms = NV_BLOCK_RESERVE_RETRY_MIN_MS;
@@ -1933,6 +1936,8 @@ static void nv_block_reserve_refill(struct work_struct *work)
         nv_block_reserve_blocks++;
         spin_unlock(&nv_block_reserve_lock);
 
+        os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL,
+                               (NvU64)NV_BLOCK_RESERVE_PAGES << PAGE_SHIFT);
         added = NV_TRUE;
     }
 
@@ -2148,6 +2153,9 @@ nv_block_reserve_shrinker_scan
 
     if (blocks_freed == 0)
         return SHRINK_STOP;
+
+    os_vram_pressure_event(NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_SHRINK,
+                           (NvU64)blocks_freed * NV_BLOCK_RESERVE_PAGES << PAGE_SHIFT);
 
     // Kicks wait for this pause, see nv_block_reserve_kick()
     WRITE_ONCE(nv_block_reserve_shrunk_until,

@@ -80,6 +80,14 @@ typedef enum
     NV_VRAM_PRESSURE_PMA_ALLOC_FAIL,
     /* RM: a contiguous PMA video memory allocation failed with NV_ERR_NO_MEMORY. */
     NV_VRAM_PRESSURE_PMA_CONTIG_FAIL,
+    /* kernel: the shrinker gave blocks of the pageblock reserve back (bytes given back). */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_SHRINK,
+    /* kernel: a block added to the pageblock reserve. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL,
+    /* kernel: a refill of the pageblock reserve got no block and waits for a retry. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_FAIL,
+    /* kernel: a refill of the pageblock reserve held a buddy block back for low free memory and found none in CMA. */
+    NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_LOW,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 

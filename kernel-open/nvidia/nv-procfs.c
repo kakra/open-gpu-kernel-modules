@@ -271,6 +271,10 @@ static const char * const nv_vram_pressure_names[NV_VRAM_PRESSURE_EVENT_COUNT] =
     [NV_VRAM_PRESSURE_SYSMEM_ARENA_FALLBACK] = "sysmem_arena_fallback",
     [NV_VRAM_PRESSURE_PMA_ALLOC_FAIL]      = "pma_alloc_fail",
     [NV_VRAM_PRESSURE_PMA_CONTIG_FAIL]     = "pma_contig_fail",
+    [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_SHRINK] = "sysmem_block_reserve_shrink",
+    [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL] = "sysmem_block_reserve_refill",
+    [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_FAIL] = "sysmem_block_reserve_refill_fail",
+    [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_LOW] = "sysmem_block_reserve_refill_low",
 };
 
 static int
