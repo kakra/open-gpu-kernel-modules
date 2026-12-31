@@ -88,6 +88,8 @@
 #include <virtualization/hypervisor/hypervisor.h>
 
 #include "gpu/bus/kern_bus.h"
+#include "gpu/mem_mgr/heap.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
 
 //
 // If timer callback comes when PM resume is in progress, then it can't be
@@ -5258,6 +5260,138 @@ rm_get_device_remove_flag
 // - offline_addresses
 //
 // Rest of the fields should be updated by caller.
+/*
+ * The PMA of a GPU for the video memory map in procfs. The caller holds the
+ * API lock, which GPU teardown takes for write, so the PMA stays.
+ */
+static NV_STATUS _rmVidmemGetPma(nv_state_t *nv, PMA **ppPma)
+{
+    OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    MemoryManager *pMemoryManager;
+    Heap *pHeap;
+
+    // Not before RM has loaded the GPU state, nor after it unloaded it
+    if (pGpu == NULL || !(nvp->flags & NV_INIT_FLAG_GPU_STATE_LOAD))
+        return NV_ERR_NOT_READY;
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        return NV_ERR_GPU_IS_LOST;
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_FULLCHIP_RESET) ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_SECONDARY_BUS_RESET))
+        return NV_ERR_GPU_IN_FULLCHIP_RESET;
+
+    pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    if (pMemoryManager == NULL || !memmgrIsPmaInitialized(pMemoryManager))
+        return NV_ERR_NOT_READY;
+
+    pHeap = MEMORY_MANAGER_GET_HEAP(pMemoryManager);
+    if (pHeap == NULL || pHeap->pPmaObject == NULL)
+        return NV_ERR_NOT_READY;
+
+    *ppPma = pHeap->pPmaObject;
+    return NV_OK;
+}
+
+NV_STATUS NV_API_CALL rm_vidmem_get_layout(
+    nvidia_stack_t     *sp,
+    nv_state_t         *nv,
+    nv_vidmem_layout_t *pLayout
+)
+{
+    THREAD_STATE_NODE threadState;
+    void *fp;
+    NV_STATUS status;
+    NvU64 base[NV_VIDMEM_MAX_REGIONS], frames[NV_VIDMEM_MAX_REGIONS];
+    NvU32 i;
+
+    portMemSet(pLayout, 0, sizeof(*pLayout));
+
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+
+    // LOCK: acquire API lock
+    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_OSAPI);
+    if (status == NV_OK)
+    {
+        PMA *pPma = NULL;
+
+        status = _rmVidmemGetPma(nv, &pPma);
+        if (status == NV_OK)
+        {
+            pmaExportLayout(pPma, NV_VIDMEM_MAX_REGIONS, &pLayout->count,
+                            base, frames, &pLayout->total_frames,
+                            &pLayout->free_frames, &pLayout->total_2m_pages,
+                            &pLayout->free_2m_pages);
+            for (i = 0; i < pLayout->count; i++)
+            {
+                pLayout->region[i].base = base[i];
+                pLayout->region[i].frames = frames[i];
+            }
+        }
+
+        // UNLOCK: release API lock
+        rmapiLockRelease();
+    }
+
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+
+    return status;
+}
+
+/*
+ * Copies the PMA bitplanes of num_frames frames of a region from first_frame
+ * on into buf, NV_VIDMEM_PLANES planes of NV_VIDMEM_CHUNK_FRAMES / 64 words.
+ * buf must be resident: PMA copies into it under its spinlock.
+ */
+NV_STATUS NV_API_CALL rm_vidmem_read_chunk(
+    nvidia_stack_t *sp,
+    nv_state_t     *nv,
+    NvU32           region,
+    NvU64           first_frame,
+    NvU64           num_frames,
+    NvU64          *buf
+)
+{
+    THREAD_STATE_NODE threadState;
+    void *fp;
+    NV_STATUS status;
+
+    ct_assert(NV_VIDMEM_PLANES == PMA_BITS_PER_PAGE);
+    ct_assert(NV_VIDMEM_FRAME_SHIFT == PMA_PAGE_SHIFT);
+    ct_assert((NV_VIDMEM_CHUNK_FRAMES % 64) == 0);
+
+    if (num_frames > NV_VIDMEM_CHUNK_FRAMES)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+
+    // LOCK: acquire API lock
+    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_OSAPI);
+    if (status == NV_OK)
+    {
+        PMA *pPma = NULL;
+
+        status = _rmVidmemGetPma(nv, &pPma);
+        if (status == NV_OK)
+        {
+            status = pmaExportBitplanes(pPma, region, first_frame, num_frames,
+                                        buf, NV_VIDMEM_CHUNK_FRAMES / 64);
+        }
+
+        // UNLOCK: release API lock
+        rmapiLockRelease();
+    }
+
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+
+    return status;
+}
+
 NV_STATUS NV_API_CALL rm_get_gpu_numa_info(
     nvidia_stack_t          *sp,
     nv_state_t              *nv,

@@ -210,6 +210,8 @@
 --undefined=rm_transition_dynamic_power
 --undefined=rm_acpi_notify
 --undefined=rm_get_power_info
+--undefined=rm_vidmem_get_layout
+--undefined=rm_vidmem_read_chunk
 --undefined=rm_hwmon_set_polling
 --undefined=rm_hwmon_read
 --undefined=rm_disable_iomap_wc

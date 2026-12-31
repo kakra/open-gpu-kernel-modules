@@ -229,6 +229,294 @@ nv_procfs_read_power(
 
 NV_DEFINE_SINGLE_NVRM_PROCFS_FILE(power);
 
+/*
+ * Video memory map of the GPU's PMA, see the commit introducing it:
+ * vidmem_layout describes vidmem_bitmap, vidmem_stats gives the PMA-wide
+ * counts without a scan. The bitmap holds, for each region and from its
+ * frame 0, chunks of NV_VIDMEM_CHUNK_FRAMES frames (the last one may be
+ * shorter); a chunk holds the NV_VIDMEM_PLANES PMA bitplanes one after the
+ * other, each ceil(frames / 64) little-endian 64-bit words with bit i of
+ * word w for frame 64 * w + i of the chunk. Each chunk is copied under the
+ * PMA spinlock, so a chunk is consistent in itself, the file as a whole is
+ * not.
+ */
+static const char * const nv_vidmem_plane_names[NV_VIDMEM_PLANES] =
+{
+    "unpinned", "pinned", "evicting", "scrubbing", "persistent",
+    "numa_reuse", "blacklist",
+};
+
+static int nv_vidmem_errno(NV_STATUS status)
+{
+    switch (status)
+    {
+        case NV_OK:
+            return 0;
+        case NV_ERR_NOT_READY:
+        case NV_ERR_GPU_IS_LOST:
+            return -ENODEV;
+        case NV_ERR_GPU_IN_FULLCHIP_RESET:
+            return -EAGAIN;
+        case NV_ERR_INVALID_ARGUMENT:
+            return -EINVAL;
+        default:
+            return -EIO;
+    }
+}
+
+static NvU64 nv_vidmem_chunk_bytes(NvU64 frames)
+{
+    return (NvU64)NV_VIDMEM_PLANES * ((frames + 63) / 64) * sizeof(NvU64);
+}
+
+// Bytes of a region in vidmem_bitmap
+static NvU64 nv_vidmem_region_bytes(NvU64 frames)
+{
+    NvU64 full = frames / NV_VIDMEM_CHUNK_FRAMES;
+    NvU64 rest = frames % NV_VIDMEM_CHUNK_FRAMES;
+
+    return full * nv_vidmem_chunk_bytes(NV_VIDMEM_CHUNK_FRAMES) +
+           (rest ? nv_vidmem_chunk_bytes(rest) : 0);
+}
+
+static int nv_vidmem_get_layout(nv_state_t *nv, nv_vidmem_layout_t *layout)
+{
+    nvidia_stack_t *sp = NULL;
+    NV_STATUS status;
+
+    if (nv_kmem_cache_alloc_stack(&sp) != 0)
+        return -ENOMEM;
+
+    status = rm_vidmem_get_layout(sp, nv, layout);
+    nv_kmem_cache_free_stack(sp);
+
+    return nv_vidmem_errno(status);
+}
+
+static int
+nv_procfs_read_vidmem_layout(
+    struct seq_file *s,
+    void *v
+)
+{
+    nv_state_t *nv = s->private;
+    nv_vidmem_layout_t *layout;
+    NvU64 first_frame = 0, offset = 0;
+    NvU32 i;
+    int ret;
+
+    layout = kzalloc(sizeof(*layout), GFP_KERNEL);
+    if (layout == NULL)
+        return -ENOMEM;
+
+    ret = nv_vidmem_get_layout(nv, layout);
+    if (ret != 0)
+        goto done;
+
+    seq_printf(s, "version 1\n");
+    seq_printf(s, "clock monotonic\n");
+    seq_printf(s, "now_ns %llu\n", ktime_get_ns());
+    seq_printf(s, "frame_size %u\n", 1U << NV_VIDMEM_FRAME_SHIFT);
+    seq_printf(s, "chunk_frames %u\n", NV_VIDMEM_CHUNK_FRAMES);
+    seq_printf(s, "chunk_bytes %llu\n", nv_vidmem_chunk_bytes(NV_VIDMEM_CHUNK_FRAMES));
+    seq_printf(s, "planes");
+    for (i = 0; i < NV_VIDMEM_PLANES; i++)
+        seq_printf(s, " %s", nv_vidmem_plane_names[i]);
+    seq_printf(s, "\n");
+    seq_printf(s, "regions %u\n", layout->count);
+
+    // region id base size frames first_frame bitmap_offset bitmap_bytes
+    for (i = 0; i < layout->count; i++)
+    {
+        NvU64 frames = layout->region[i].frames;
+        NvU64 bytes = nv_vidmem_region_bytes(frames);
+
+        seq_printf(s, "region %u base 0x%llx size %llu frames %llu first_frame %llu offset %llu bytes %llu\n",
+                   i, layout->region[i].base,
+                   frames << NV_VIDMEM_FRAME_SHIFT, frames, first_frame,
+                   offset, bytes);
+        first_frame += frames;
+        offset += bytes;
+    }
+    seq_printf(s, "bitmap_bytes %llu\n", offset);
+
+done:
+    kfree(layout);
+    return ret;
+}
+
+NV_DEFINE_SINGLE_NVRM_PROCFS_FILE(vidmem_layout);
+
+static int
+nv_procfs_read_vidmem_stats(
+    struct seq_file *s,
+    void *v
+)
+{
+    nv_state_t *nv = s->private;
+    nv_vidmem_layout_t *layout;
+    int ret;
+
+    layout = kzalloc(sizeof(*layout), GFP_KERNEL);
+    if (layout == NULL)
+        return -ENOMEM;
+
+    ret = nv_vidmem_get_layout(nv, layout);
+    if (ret == 0)
+    {
+        seq_printf(s, "now_ns %llu\n", ktime_get_ns());
+        seq_printf(s, "total_frames %llu\n", layout->total_frames);
+        seq_printf(s, "free_frames %llu\n", layout->free_frames);
+        seq_printf(s, "total_2m_pages %llu\n", layout->total_2m_pages);
+        seq_printf(s, "free_2m_pages %llu\n", layout->free_2m_pages);
+    }
+
+    kfree(layout);
+    return ret;
+}
+
+NV_DEFINE_SINGLE_NVRM_PROCFS_FILE(vidmem_stats);
+
+typedef struct
+{
+    nv_state_t *nv;
+    nv_vidmem_layout_t layout;
+    NvU64 buf[NV_VIDMEM_PLANES * (NV_VIDMEM_CHUNK_FRAMES / 64)];
+} nv_vidmem_bitmap_file_t;
+
+static int
+nv_procfs_open_vidmem_bitmap(
+    struct inode *inode,
+    struct file *file
+)
+{
+    nv_vidmem_bitmap_file_t *f = kvzalloc(sizeof(*f), GFP_KERNEL);
+
+    if (f == NULL)
+        return -ENOMEM;
+
+    f->nv = NV_PDE_DATA(inode);
+    file->private_data = f;
+
+    return 0;
+}
+
+static int
+nv_procfs_release_vidmem_bitmap(
+    struct inode *inode,
+    struct file *file
+)
+{
+    kvfree(file->private_data);
+    return 0;
+}
+
+/*
+ * Reads whole or partial chunks; offset and size must be multiples of 8.
+ * Each chunk is fetched under the PMA lock right before it is copied out.
+ */
+static ssize_t
+nv_procfs_read_vidmem_bitmap(
+    struct file *file,
+    char __user *ubuf,
+    size_t size,
+    loff_t *ppos
+)
+{
+    nv_vidmem_bitmap_file_t *f = file->private_data;
+    nvidia_stack_t *sp = NULL;
+    NvU64 pos = *ppos, region_start = 0;
+    size_t done = 0;
+    NvU32 r;
+    int ret;
+
+    if ((pos % sizeof(NvU64)) != 0 || (size % sizeof(NvU64)) != 0)
+        return -EINVAL;
+
+    ret = nv_down_read_interruptible(&nv_system_pm_lock);
+    if (ret < 0)
+        return ret;
+
+    ret = nv_vidmem_get_layout(f->nv, &f->layout);
+    if (ret != 0)
+        goto out;
+
+    if (nv_kmem_cache_alloc_stack(&sp) != 0)
+    {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    for (r = 0; r < f->layout.count && done < size; r++)
+    {
+        NvU64 frames = f->layout.region[r].frames;
+        NvU64 region_bytes = nv_vidmem_region_bytes(frames);
+        NvU64 full_bytes = nv_vidmem_chunk_bytes(NV_VIDMEM_CHUNK_FRAMES);
+
+        while (done < size && pos >= region_start &&
+               pos < region_start + region_bytes)
+        {
+            NvU64 in_region = pos - region_start;
+            NvU64 chunk = in_region / full_bytes;
+            NvU64 first = chunk * NV_VIDMEM_CHUNK_FRAMES;
+            NvU64 n = min_t(NvU64, NV_VIDMEM_CHUNK_FRAMES, frames - first);
+            NvU64 plane_words = (n + 63) / 64;
+            NvU64 in_chunk = in_region - chunk * full_bytes;
+            NvU64 chunk_bytes = nv_vidmem_chunk_bytes(n);
+            NvU64 len = min_t(NvU64, chunk_bytes - in_chunk, size - done);
+            NvU32 p;
+            NV_STATUS status;
+
+            status = rm_vidmem_read_chunk(sp, f->nv, r, first, n, f->buf);
+            if (status != NV_OK)
+            {
+                ret = nv_vidmem_errno(status);
+                goto out;
+            }
+
+            // RM laid the planes out for a full chunk; close the gaps of a short one
+            for (p = 1; p < NV_VIDMEM_PLANES && plane_words < NV_VIDMEM_CHUNK_FRAMES / 64; p++)
+            {
+                memmove(&f->buf[p * plane_words],
+                        &f->buf[p * (NV_VIDMEM_CHUNK_FRAMES / 64)],
+                        plane_words * sizeof(NvU64));
+            }
+
+            if (copy_to_user(ubuf + done, (char *)f->buf + in_chunk, len))
+            {
+                ret = -EFAULT;
+                goto out;
+            }
+
+            done += len;
+            pos += len;
+        }
+
+        region_start += region_bytes;
+    }
+
+out:
+    if (sp != NULL)
+        nv_kmem_cache_free_stack(sp);
+    up_read(&nv_system_pm_lock);
+
+    if (done > 0)
+    {
+        *ppos = pos;
+        return done;
+    }
+
+    return ret;
+}
+
+static const nv_proc_ops_t nv_procfs_vidmem_bitmap_fops = {
+    NV_PROC_OPS_SET_OWNER()
+    .NV_PROC_OPS_OPEN    = nv_procfs_open_vidmem_bitmap,
+    .NV_PROC_OPS_READ    = nv_procfs_read_vidmem_bitmap,
+    .NV_PROC_OPS_LSEEK   = default_llseek,
+    .NV_PROC_OPS_RELEASE = nv_procfs_release_vidmem_bitmap,
+};
+
 static int
 nv_procfs_read_version(
     struct seq_file *s,
@@ -1675,6 +1963,18 @@ int nv_procfs_add_gpu(nv_linux_state_t *nvl)
         goto failed;
 
     entry = NV_CREATE_PROC_FILE("power", proc_nvidia_gpu, power, nv);
+    if (!entry)
+        goto failed;
+
+    entry = NV_CREATE_PROC_FILE("vidmem_layout", proc_nvidia_gpu, vidmem_layout, nv);
+    if (!entry)
+        goto failed;
+
+    entry = NV_CREATE_PROC_FILE("vidmem_bitmap", proc_nvidia_gpu, vidmem_bitmap, nv);
+    if (!entry)
+        goto failed;
+
+    entry = NV_CREATE_PROC_FILE("vidmem_stats", proc_nvidia_gpu, vidmem_stats, nv);
     if (!entry)
         goto failed;
 

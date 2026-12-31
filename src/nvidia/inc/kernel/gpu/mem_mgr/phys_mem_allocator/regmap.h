@@ -60,6 +60,9 @@ typedef struct pma_regmap
 
 void pmaRegmapPrint(PMA_REGMAP *pMap);
 
+void pmaRegmapCopyPlanes(PMA_REGMAP *pMap, NvU64 firstFrame, NvU64 numFrames,
+                         NvU64 *pBuf, NvU64 planeWords);
+
 
 /*!
  * @brief Initializes the regmap for PMA uses

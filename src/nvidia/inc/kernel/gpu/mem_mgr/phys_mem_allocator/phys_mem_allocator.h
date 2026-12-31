@@ -576,6 +576,26 @@ PMA_STATS *pmaGetStats(PMA *pPma);
 void pmaGetFreeMemory(PMA *pPma, NvU64 *pBytesFree);
 
 /*!
+ * @brief Copies the state and attribute bitplanes of numFrames frames of a
+ * region, from frame firstFrame (a multiple of 64) on, into pBuf: plane p
+ * at word p * planeWords, one bit per frame, PMA_BITS_PER_PAGE planes in
+ * MAP_IDX order. Holds the PMA lock only for the copy.
+ *
+ * @return NV_ERR_INVALID_ARGUMENT for a region or range that does not exist
+ */
+NV_STATUS pmaExportBitplanes(PMA *pPma, NvU32 regionIdx, NvU64 firstFrame,
+                             NvU64 numFrames, NvU64 *pBuf, NvU64 planeWords);
+
+/*!
+ * @brief Returns the regions (base address, frames) and the PMA-wide frame
+ * and 2 MiB page counts, without a scan. At most maxRegions regions.
+ */
+void pmaExportLayout(PMA *pPma, NvU32 maxRegions, NvU32 *pCount,
+                     NvU64 *pBase, NvU64 *pFrames, NvU64 *pTotalFrames,
+                     NvU64 *pFreeFrames, NvU64 *pTotal2mPages,
+                     NvU64 *pFree2mPages);
+
+/*!
  * @brief Returns information about the total free FB memory available
  * for localized allocations on the requested uGPU core.
  *

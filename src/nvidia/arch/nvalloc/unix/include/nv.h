@@ -780,6 +780,26 @@ typedef struct
     const char *db_support;
 } nv_power_info_t;
 
+/* Video memory map of a GPU's PMA, see rm_vidmem_get_layout() */
+#define NV_VIDMEM_MAX_REGIONS     32
+#define NV_VIDMEM_FRAME_SHIFT     16      /* PMA frames of 64 KiB */
+#define NV_VIDMEM_PLANES          7       /* PMA bitplanes per frame */
+#define NV_VIDMEM_CHUNK_FRAMES    32768   /* frames per locked copy */
+
+typedef struct
+{
+    NvU32 count;
+    struct
+    {
+        NvU64 base;         /* physical address of frame 0 */
+        NvU64 frames;
+    } region[NV_VIDMEM_MAX_REGIONS];
+    NvU64 total_frames;
+    NvU64 free_frames;
+    NvU64 total_2m_pages;
+    NvU64 free_2m_pages;
+} nv_vidmem_layout_t;
+
 /*
  * Sensors read from the RM user shared data (RUSD) page for hwmon.
  * A reading with timestamp 0 has no valid data.
@@ -1338,6 +1358,8 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
 void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
 NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
 void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
+NV_STATUS  NV_API_CALL rm_vidmem_get_layout(nvidia_stack_t *, nv_state_t *, nv_vidmem_layout_t *);
+NV_STATUS  NV_API_CALL rm_vidmem_read_chunk(nvidia_stack_t *, nv_state_t *, NvU32, NvU64, NvU64, NvU64 *);
 NV_STATUS  NV_API_CALL rm_hwmon_set_polling(nvidia_stack_t *, nv_state_t *, NvBool, NvBool);
 void       NV_API_CALL rm_hwmon_read(nvidia_stack_t *, nv_state_t *, nv_hwmon_reading_t *, NvU32 *);
 

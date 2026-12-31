@@ -1845,6 +1845,81 @@ pmaUnregisterEvictionCb
     portSyncMutexRelease(pPma->pEvictionCallbacksLock);
 }
 
+NV_STATUS
+pmaExportBitplanes
+(
+    PMA   *pPma,
+    NvU32  regionIdx,
+    NvU64  firstFrame,
+    NvU64  numFrames,
+    NvU64 *pBuf,
+    NvU64  planeWords
+)
+{
+    PMA_REGMAP *pRegmap;
+    NV_STATUS status = NV_ERR_INVALID_ARGUMENT;
+
+    if ((firstFrame % 64) != 0 || numFrames == 0 ||
+        ((numFrames + 63) / 64) > planeWords)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    portSyncSpinlockAcquire(pPma->pPmaLock);
+    if (regionIdx < pPma->regSize && pPma->pRegions[regionIdx] != NULL)
+    {
+        pRegmap = (PMA_REGMAP *)pPma->pRegions[regionIdx];
+        if (firstFrame < pRegmap->totalFrames &&
+            numFrames <= pRegmap->totalFrames - firstFrame)
+        {
+            pmaRegmapCopyPlanes(pRegmap, firstFrame, numFrames, pBuf, planeWords);
+            status = NV_OK;
+        }
+    }
+    portSyncSpinlockRelease(pPma->pPmaLock);
+
+    return status;
+}
+
+void
+pmaExportLayout
+(
+    PMA   *pPma,
+    NvU32  maxRegions,
+    NvU32 *pCount,
+    NvU64 *pBase,
+    NvU64 *pFrames,
+    NvU64 *pTotalFrames,
+    NvU64 *pFreeFrames,
+    NvU64 *pTotal2mPages,
+    NvU64 *pFree2mPages
+)
+{
+    NvU32 i, n = 0;
+    NvU64 total = 0;
+
+    portSyncSpinlockAcquire(pPma->pPmaLock);
+    for (i = 0; i < pPma->regSize; i++)
+    {
+        PMA_REGMAP *pRegmap = (PMA_REGMAP *)pPma->pRegions[i];
+
+        if (pRegmap == NULL || pPma->pRegDescriptors[i] == NULL)
+            continue;
+
+        total += pRegmap->totalFrames;
+        if (n < maxRegions)
+        {
+            pBase[n] = pPma->pRegDescriptors[i]->base;
+            pFrames[n] = pRegmap->totalFrames;
+            n++;
+        }
+    }
+    *pCount = n;
+    *pTotalFrames = total;
+    *pFreeFrames = pPma->pmaStats.numFreeFrames;
+    *pTotal2mPages = pPma->pmaStats.num2mbPages;
+    *pFree2mPages = pPma->pmaStats.numFree2mbPages;
+    portSyncSpinlockRelease(pPma->pPmaLock);
+}
+
 void
 pmaGetFreeMemory
 (

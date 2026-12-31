@@ -2220,6 +2220,28 @@ alignAndReturn:
 }
 
 
+// The caller holds the PMA lock; firstFrame is a multiple of 64
+void
+pmaRegmapCopyPlanes
+(
+    PMA_REGMAP *pRegmap,
+    NvU64       firstFrame,
+    NvU64       numFrames,
+    NvU64      *pBuf,
+    NvU64       planeWords
+)
+{
+    NvU64 startIdx = PAGE_MAPIDX(firstFrame);
+    NvU64 words = PAGE_MAPIDX(numFrames - 1) + 1;
+    NvU32 p;
+
+    for (p = 0; p < PMA_BITS_PER_PAGE; p++)
+    {
+        portMemCopy(&pBuf[p * planeWords], words * sizeof(NvU64),
+                    &pRegmap->map[p][startIdx], words * sizeof(NvU64));
+    }
+}
+
 void
 pmaRegmapGetSize
 (
