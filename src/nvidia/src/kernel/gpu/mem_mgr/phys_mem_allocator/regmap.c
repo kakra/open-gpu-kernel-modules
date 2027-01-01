@@ -1438,6 +1438,17 @@ loop_begin:
                 return -1;
 
 localized_free_found:
+                //
+                // The boundary of a localized region is aligned to the
+                // region's stride, but the end of a run has to be aligned
+                // to realAlign, which depends on its length: align it
+                // down again, as after a used frame below.
+                //
+                if (frameBaseIdx < realAlign)
+                {
+                    return -1;
+                }
+                frameBaseIdx = alignDownToMod(frameBaseIdx, frameAlignment, realAlign);
                 goto loop_begin;
             }
 
