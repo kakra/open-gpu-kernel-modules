@@ -129,6 +129,13 @@ _gvaspaceFreeVASBlock
     NvU32     *pInvalCursor
 );
 
+static void
+_gvaspaceMapNodeDrop
+(
+    GVAS_BLOCK *pVASBlock,
+    NvU64       vaLo
+);
+
 static NV_STATUS
 _gvaspaceMappingInsert
 (
@@ -1369,10 +1376,33 @@ _gvaspaceInternalFree
     //
     // Unmap any leaked mappings.
     //
+    // Every pass must take a node out of the tree, or the loop never ends,
+    // with the RM locks held. gvaspaceUnmapChecked() keeps the node when it
+    // fails before the page table walk, so that the DMA caller can roll
+    // back; here nothing rolls back, so drop the node instead. A node
+    // outside this block can't be unmapped by its address: it is in no VA
+    // block, or in another one, whose mappings must not be touched. Drop
+    // it without unmapping.
+    //
     btreeEnumStart(0, &pMapNode, pVASBlock->pMapTree);
     while (NULL != pMapNode)
     {
-        gvaspaceUnmap(pGVAS, pGpu, pMapNode->keyStart, pMapNode->keyEnd);
+        const NvU64 mapLo = pMapNode->keyStart;
+        const NvU64 mapHi = pMapNode->keyEnd;
+
+        if ((mapLo < pMemBlock->begin) || (mapHi > pMemBlock->end))
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Dropping mapping 0x%llx-0x%llx outside VA block 0x%llx-0x%llx\n",
+                      mapLo, mapHi, pMemBlock->begin, pMemBlock->end);
+            os_fix_hit_event(NV_FIX_HIT_GVAS_FREE_ORPHAN_NODE, mapHi - mapLo + 1);
+            _gvaspaceMapNodeDrop(pVASBlock, mapLo);
+        }
+        else if (gvaspaceUnmapChecked(pGVAS, pGpu, mapLo, mapHi) != NV_OK)
+        {
+            os_fix_hit_event(NV_FIX_HIT_GVAS_FREE_STRAY_NODE, mapHi - mapLo + 1);
+            _gvaspaceMapNodeDrop(pVASBlock, mapLo);
+        }
 
         btreeEnumStart(0, &pMapNode, pVASBlock->pMapTree);
     }
@@ -4238,6 +4268,29 @@ done:
 
     portMemFree(pMapNode);
     return status;
+}
+
+/*!
+ * @brief Free the mapping node that starts at vaLo without touching the page
+ * tables, if it is still in the tree.
+ */
+static void
+_gvaspaceMapNodeDrop
+(
+    GVAS_BLOCK *pVASBlock,
+    NvU64       vaLo
+)
+{
+    NODE *pMapNode = NULL;
+
+    if ((btreeSearch(vaLo, &pMapNode, pVASBlock->pMapTree) != NV_OK) ||
+        (pMapNode->keyStart != vaLo))
+    {
+        return;
+    }
+
+    NV_ASSERT_OR_RETURN_VOID(btreeUnlink(pMapNode, &pVASBlock->pMapTree) == NV_OK);
+    portMemFree(pMapNode);
 }
 
 /*!

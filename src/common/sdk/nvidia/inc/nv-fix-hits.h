@@ -66,6 +66,10 @@ typedef enum
     NV_FIX_HIT_DMA_UNMAP_FREE_RETAINED,
     /* RM: the VA space refused an unmap before its page table walk. */
     NV_FIX_HIT_GVAS_UNMAP_REFUSED,
+    /* RM: freeing a VA block dropped a mapping node whose unmap failed. */
+    NV_FIX_HIT_GVAS_FREE_STRAY_NODE,
+    /* RM: freeing a VA block dropped a mapping node outside the block. */
+    NV_FIX_HIT_GVAS_FREE_ORPHAN_NODE,
     NV_FIX_HIT_EVENT_COUNT
 } nv_fix_hit_event_t;
 

@@ -304,6 +304,8 @@ static const char * const nv_fix_hit_names[NV_FIX_HIT_EVENT_COUNT] =
     [NV_FIX_HIT_DMA_SPLIT_REFUSED]          = "dma_split_refused",
     [NV_FIX_HIT_DMA_UNMAP_FREE_RETAINED]    = "dma_unmap_free_retained",
     [NV_FIX_HIT_GVAS_UNMAP_REFUSED]         = "gvas_unmap_refused",
+    [NV_FIX_HIT_GVAS_FREE_STRAY_NODE]       = "gvas_free_stray_node",
+    [NV_FIX_HIT_GVAS_FREE_ORPHAN_NODE]      = "gvas_free_orphan_node",
     [NV_FIX_HIT_DMA_UNMAP_SHIFT_NORMALIZED] = "dma_unmap_shift_normalized",
 };
 
