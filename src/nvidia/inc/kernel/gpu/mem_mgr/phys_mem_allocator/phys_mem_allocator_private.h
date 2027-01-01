@@ -106,6 +106,21 @@ struct _PMA_MAP_INFO
     pmaMapSetEvictingFrames_t  pmaMapSetEvictingFrames;
 };
 
+//
+// A contiguous allocation that failed, remembered until frames may become
+// available again (PMA::freeGeneration changes).
+//
+#define PMA_NEG_CACHE_SIZE 4
+
+typedef struct
+{
+    NvU64   frames;                                             // Frames requested
+    NvU64   alignment;                                          // Alignment of the start, a power of two
+    NvU64   pageSize;
+    NvU32   key;                                                // PMA_ALLOCATE_* flags that select where to look
+    NvBool  bValid;
+} PMA_NEG_CACHE_ENTRY;
+
 struct _PMA
 {
     PORT_SPINLOCK           *pPmaLock;                          // PMA-wide lock
@@ -157,6 +172,12 @@ struct _PMA
 
     // Diagnostics
     volatile NvU32          allocInFlight;                      // Callers inside pmaAllocatePages()
+
+    // Negative cache of failed contiguous allocations, under pPmaLock
+    volatile NvU64          freeGeneration;                     // Bumped when frames may become available
+    NvU64                   negCacheGen;                        // freeGeneration the entries are valid for
+    NvU32                   negCacheNext;                       // Next entry to replace
+    PMA_NEG_CACHE_ENTRY     negCache[PMA_NEG_CACHE_SIZE];
 };
 
 #ifdef __cplusplus

@@ -612,6 +612,9 @@ NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
  * counts the failed contiguous video memory allocations by the physicality,
  * format, ISO flag and type the client asked for. cheap_* counts the steps
  * of failed allocations skipped because they could not change the result.
+ * The failures from the negative cache (cheap_neg_cache_hit) are not in
+ * count and the fields that follow it, which describe failures that
+ * scanned; vram_pressure counts them in pma_contig_fail.
  */
 /* Names of the nv_pma_cheap_event_t counters, in order. */
 static const char * const nv_pma_cheap_names[NV_PMA_CHEAP_EVENT_COUNT] =
@@ -620,6 +623,9 @@ static const char * const nv_pma_cheap_names[NV_PMA_CHEAP_EVENT_COUNT] =
     [NV_PMA_CHEAP_SCRUB1_SKIPPED_SHORT] = "cheap_scrub1_skipped_short",
     [NV_PMA_CHEAP_SCRUB1_SKIPPED_IDLE] = "cheap_scrub1_skipped_idle",
     [NV_PMA_CHEAP_SCRUB_PENDING] = "cheap_scrub_pending",
+    [NV_PMA_CHEAP_SCAN2_SKIPPED] = "cheap_scan2_skipped",
+    [NV_PMA_CHEAP_NEG_CACHE_HIT] = "cheap_neg_cache_hit",
+    [NV_PMA_CHEAP_NEG_CACHE_STORE] = "cheap_neg_cache_store",
 };
 
 static int

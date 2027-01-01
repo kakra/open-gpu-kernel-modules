@@ -90,6 +90,21 @@ _pmaScanTimed
 // calling the scrubber idle.
 //
 static NvBool
+_pmaScrubSubmitsNone
+(
+    PMA *pPma
+)
+{
+    if (*(volatile NvU32 *)&pPma->scrubSubmitsPending != 0)
+    {
+        os_pma_cheap_event(NV_PMA_CHEAP_SCRUB_PENDING);
+        return NV_FALSE;
+    }
+
+    return NV_TRUE;
+}
+
+static NvBool
 _pmaScrubberIdle
 (
     PMA *pPma
@@ -101,13 +116,109 @@ _pmaScrubberIdle
     if (*(volatile NvLength *)&pPma->pScrubObj->scrubListSize != 0)
         return NV_FALSE;
 
-    if (*(volatile NvU32 *)&pPma->scrubSubmitsPending != 0)
-    {
-        os_pma_cheap_event(NV_PMA_CHEAP_SCRUB_PENDING);
+    return _pmaScrubSubmitsNone(pPma);
+}
+
+//
+// The negative cache: a contiguous allocation that failed without calling an
+// eviction helper fails again, as long as no frame may have become available
+// since its last scan (the free generation is the same) and the scrubber
+// holds no work, for the same or a larger size at the same or a larger
+// alignment, looking in the same place. A larger power-of-two alignment
+// allows a subset of the start frames, a larger size needs a run that
+// contains the smaller one. An entry that allowed eviction also stands for a
+// request that does not; a failure whose last scan did not look at evictable
+// frames (the retry after the scrubber wait) is entered as one that did not
+// allow eviction. Requests that name an address range, a region, a
+// speed or localized memory, or that turn the blacklist off, are not cached.
+//
+#define PMA_NEG_CACHE_KEY_MASK (PMA_ALLOCATE_DONT_EVICT | PMA_ALLOCATE_PROTECTED_REGION | \
+                                PMA_ALLOCATE_NO_ZERO)
+#define PMA_NEG_CACHE_SKIP     (PMA_ALLOCATE_SPECIFY_ADDRESS_RANGE | PMA_ALLOCATE_SPECIFY_REGION_ID | \
+                                PMA_ALLOCATE_SPECIFY_MINIMUM_SPEED | PMA_ALLOCATE_TURN_BLACKLIST_OFF | \
+                                PMA_ALLOCATE_LOCALIZED_UGPU0 | PMA_ALLOCATE_LOCALIZED_UGPU1)
+
+static NvBool
+_pmaNegCacheEligible
+(
+    NvU32 flags
+)
+{
+    return (flags & PMA_ALLOCATE_CONTIGUOUS) && !(flags & PMA_NEG_CACHE_SKIP);
+}
+
+// Call with pPmaLock held.
+static NvBool
+_pmaNegCacheLookup
+(
+    PMA   *pPma,
+    NvU64  frames,
+    NvU64  alignment,
+    NvU64  pageSize,
+    NvU32  flags
+)
+{
+    NvU32 key = flags & PMA_NEG_CACHE_KEY_MASK;
+    NvU32 i;
+
+    if (pPma->negCacheGen != pPma->freeGeneration)
         return NV_FALSE;
+
+    for (i = 0; i < PMA_NEG_CACHE_SIZE; i++)
+    {
+        PMA_NEG_CACHE_ENTRY *pEntry = &pPma->negCache[i];
+
+        if (!pEntry->bValid || (pEntry->pageSize != pageSize))
+            continue;
+        if ((pEntry->key & ~PMA_ALLOCATE_DONT_EVICT) != (key & ~PMA_ALLOCATE_DONT_EVICT))
+            continue;
+        if ((pEntry->key & PMA_ALLOCATE_DONT_EVICT) && !(key & PMA_ALLOCATE_DONT_EVICT))
+            continue;
+        if ((frames >= pEntry->frames) && (alignment >= pEntry->alignment))
+            return NV_TRUE;
     }
 
-    return NV_TRUE;
+    return NV_FALSE;
+}
+
+// Call with pPmaLock held. gen is the free generation of the failed scan.
+static void
+_pmaNegCacheStore
+(
+    PMA   *pPma,
+    NvU64  gen,
+    NvU64  frames,
+    NvU64  alignment,
+    NvU64  pageSize,
+    NvU32  flags
+)
+{
+    PMA_NEG_CACHE_ENTRY *pEntry;
+
+    // Frames may have become available since the scan.
+    if (gen != pPma->freeGeneration)
+        return;
+
+    if (pPma->negCacheGen != gen)
+    {
+        portMemSet(pPma->negCache, 0, sizeof(pPma->negCache));
+        pPma->negCacheGen  = gen;
+        pPma->negCacheNext = 0;
+    }
+    else if (_pmaNegCacheLookup(pPma, frames, alignment, pageSize, flags))
+    {
+        return;
+    }
+
+    pEntry = &pPma->negCache[pPma->negCacheNext];
+    pPma->negCacheNext = (pPma->negCacheNext + 1) % PMA_NEG_CACHE_SIZE;
+
+    pEntry->frames    = frames;
+    pEntry->alignment = alignment;
+    pEntry->pageSize  = pageSize;
+    pEntry->key       = flags & PMA_NEG_CACHE_KEY_MASK;
+    pEntry->bValid    = NV_TRUE;
+    os_pma_cheap_event(NV_PMA_CHEAP_NEG_CACHE_STORE);
 }
 
 typedef NV_STATUS (*scanFunc)(void *, NvU64, NvU64, NvU64, NvU64, NvU64*, NvU64, NvU64, NvBool, NvU32, NvU64*, NvBool, NvBool);
@@ -612,6 +723,8 @@ pmaRegisterRegion
     }
 
     pPma->pRegions[id] = pMap;
+    pmaRegmapSetFreeGeneration(pMap, &pPma->freeGeneration);
+    pPma->freeGeneration++;
 
     // Deep copy of descriptor
     pPma->pRegDescriptors[id] =
@@ -705,6 +818,10 @@ _pmaAllocatePages
     NvU64 scanStartNs = 0;
     NvU32 scanIdx = 0;
     NvBool bScanTimed = NV_TRUE;
+    NvU64 scanGen = 0;
+    NvBool bScanEvict = NV_FALSE;
+    NvBool bPredicted = NV_FALSE;
+    NvBool bNegCache = NV_FALSE;
 
     if (pPma == NULL || pPages == NULL || allocationCount == 0
         || (pageSize != _PMA_64KB && pageSize != _PMA_128KB && pageSize != _PMA_2MB && pageSize != _PMA_512MB)
@@ -846,6 +963,29 @@ _pmaAllocatePages
         return status;
     }
 
+    //
+    // A contiguous request that failed before, with nothing freed since,
+    // fails without waiting for the allocation mutex, scanning and waiting
+    // for the scrubber again.
+    //
+    bNegCache = _pmaNegCacheEligible(flags);
+    if (bNegCache && _pmaScrubberIdle(pPma))
+    {
+        NvBool bHit;
+
+        portSyncSpinlockAcquire(pPma->pPmaLock);
+        bHit = _pmaNegCacheLookup(pPma, numFramesToAllocateTotal, alignment,
+                                  pageSize, flags);
+        portSyncSpinlockRelease(pPma->pPmaLock);
+
+        if (bHit)
+        {
+            pTrace->neg_cache_hit = NV_TRUE;
+            os_pma_cheap_event(NV_PMA_CHEAP_NEG_CACHE_HIT);
+            return NV_ERR_NO_MEMORY;
+        }
+    }
+
     if (bScrubOnFree)
     {
         NvU64 lockStartNs = _pmaTimeNs();
@@ -887,6 +1027,12 @@ pmaAllocatePages_retry:
     scanStartNs = _pmaTimeNs();
     bScanTimed = NV_FALSE;
 
+    //
+    // Whether this pass may evict: a failure stands for requests that allow
+    // eviction only if its last scan looked at evictable frames too.
+    //
+    bScanEvict = tryEvict;
+
     // Check if scrubbing is done before allocating each time before we retry
     if (bScrubOnFree)
     {
@@ -903,11 +1049,14 @@ pmaAllocatePages_retry:
 
     NV_ASSERT(pmaStateCheck(pPma));
 
+    scanGen = pPma->freeGeneration;
+
     prediction = _pmaPredictOutOfMemory(pPma, allocationCount, pageSize, allocationOptions);
     if (!tryEvict && (prediction == NV_ERR_NO_MEMORY))
     {
         NV_PRINTF(LEVEL_INFO, "Returning OOM from prediction path.\n");
         status = NV_ERR_NO_MEMORY;
+        bPredicted = NV_TRUE;
         goto normal_exit;
     }
 
@@ -1258,8 +1407,29 @@ pmaAllocatePages_retry:
 
             tryAlloc = NV_FALSE;
             tryEvict = NV_FALSE;
-            NV_PRINTF(LEVEL_INFO, "Retrying after waiting for scrubber\n");
-            goto pmaAllocatePages_retry;
+
+            //
+            // The retry scans for free frames only, a subset of what the
+            // first pass looked for. Without a frame that may have become
+            // available since, a contiguous one fails the same way. Not a
+            // discontiguous one: with ALLOW_PARTIAL, the retry is the pass
+            // that returns the pages found. Nor while a free has frames
+            // marked as being scrubbed that the scrubber does not hold yet
+            // (see _pmaScrubberIdle()): they may come free before the retry
+            // scans, as they may in the original driver.
+            //
+            if (contigFlag && (pTrace->helper_calls == 0) &&
+                (*(volatile NvU64 *)&pPma->freeGeneration == scanGen) &&
+                _pmaScrubSubmitsNone(pPma))
+            {
+                os_pma_cheap_event(NV_PMA_CHEAP_SCAN2_SKIPPED);
+                pTrace->scrub_retired = NV_FALSE;
+            }
+            else
+            {
+                NV_PRINTF(LEVEL_INFO, "Retrying after waiting for scrubber\n");
+                goto pmaAllocatePages_retry;
+            }
         }
 
         if (blacklistOffFlag)
@@ -1270,6 +1440,14 @@ pmaAllocatePages_retry:
                     continue;
                 _pmaReallocBlacklistPages(pPma, regionIdx, blacklistOffAddrStart[regionIdx], blacklistOffRangeSize[regionIdx]);
             }
+        }
+        if (bNegCache && (pTrace->helper_calls == 0))
+        {
+            portSyncSpinlockAcquire(pPma->pPmaLock);
+            _pmaNegCacheStore(pPma, scanGen, numFramesToAllocateTotal, alignment,
+                              pageSize, bScanEvict ? flags :
+                              (flags | PMA_ALLOCATE_DONT_EVICT));
+            portSyncSpinlockRelease(pPma->pPmaLock);
         }
         if (bScrubOnFree)
         {
@@ -1426,6 +1604,19 @@ pmaAllocatePages_retry:
 normal_exit:
     _pmaScanTimed(pTrace, scanIdx, scanStartNs, &bScanTimed);
 
+    //
+    // A failure of the prediction is not entered: it is not exact for every
+    // alignment (pages smaller than 2 MiB with a forced 2 MiB alignment), so
+    // it does not stand for other alignments as a scan does.
+    //
+    if ((status == NV_ERR_NO_MEMORY) && bNegCache && !bPredicted &&
+        (pTrace->helper_calls == 0))
+    {
+        _pmaNegCacheStore(pPma, scanGen, numFramesToAllocateTotal, alignment,
+                          pageSize, bScanEvict ? flags :
+                          (flags | PMA_ALLOCATE_DONT_EVICT));
+    }
+
     if (blacklistOffFlag)
     {
         for (regionIdx = 0; regionIdx < pPma->regSize; regionIdx++)
@@ -1514,6 +1705,14 @@ pmaAllocatePages
         return status;
 
     os_vram_pressure_event(NV_VRAM_PRESSURE_PMA_CONTIG_FAIL, bytes);
+
+    //
+    // A hit of the negative cache repeats a failure already recorded, with
+    // the same free memory; it is counted as cheap_neg_cache_hit only, and
+    // spares the PMA lock for the largest free run.
+    //
+    if (trace.neg_cache_hit)
+        return status;
 
     largestOffset = 0;
     diagStartNs = _pmaTimeNs();
@@ -1923,6 +2122,8 @@ pmaRegisterEvictionCb
         pPma->evictPagesCb = pEvictPagesCb;
         pPma->evictRangeCb = pEvictRangeCb;
         pPma->evictCtxPtr  = ctxPtr;
+        // Frames may be evictable now: failures cached without it are stale.
+        pPma->freeGeneration++;
     }
     else
     {

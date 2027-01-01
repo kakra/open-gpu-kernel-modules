@@ -56,9 +56,17 @@ typedef struct pma_regmap
     NvU64 frameEvictionsInProcess;    /* Count of frame evictions in-process */
     PMA_STATS *pPmaStats;             /* Point back to the public struct in PMA structure */
     NvBool bProtected;                /* The memory segment tracked by this regmap is protected (VPR/CPR) */
+    volatile NvU64 *pFreeGeneration;  /* Bumped when frames may have become available, NULL if unused */
 } PMA_REGMAP;
 
 void pmaRegmapPrint(PMA_REGMAP *pMap);
+
+/*!
+ * @brief Points the regmap at a counter it bumps whenever frames may have
+ * become available: freed, unpinned, or an attribute such as scrubbing
+ * cleared. Allocations and attributes being set leave it alone.
+ */
+void pmaRegmapSetFreeGeneration(void *pMap, volatile NvU64 *pFreeGeneration);
 
 void pmaRegmapCopyPlanes(PMA_REGMAP *pMap, NvU64 firstFrame, NvU64 numFrames,
                          NvU64 *pBuf, NvU64 planeWords);

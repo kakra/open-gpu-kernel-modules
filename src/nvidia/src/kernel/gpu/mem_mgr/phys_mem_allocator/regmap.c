@@ -406,6 +406,16 @@ pmaRegMapScanContiguousNumaEviction
     return status;
 }
 
+void
+pmaRegmapSetFreeGeneration
+(
+    void           *pMap,
+    volatile NvU64 *pFreeGeneration
+)
+{
+    ((PMA_REGMAP *)pMap)->pFreeGeneration = pFreeGeneration;
+}
+
 void *
 pmaRegmapInit
 (
@@ -772,6 +782,21 @@ _pmaRegmapChangeLocalizedRegionStateAttrib
 
     NV_ASSERT(pRegmap != NULL);
     NV_ASSERT(frame + len <= pRegmap->totalFrames);
+
+    //
+    // Frames may become available unless this pins them or only sets
+    // attributes. Writing the state to free or unpinned, or clearing an
+    // attribute (scrubbing done, eviction over, blacklist lifted), bumps
+    // the generation. Allocating pinned frames rewrites their attributes
+    // too, which counts as an allocation.
+    //
+    if ((pRegmap->pFreeGeneration != NULL) &&
+        ((writeMask & STATE_MASK) ?
+            ((newState & STATE_MASK) != STATE_PIN) :
+            ((writeMask & ~newState & ATTRIB_MASK) != 0)))
+    {
+        (*pRegmap->pFreeGeneration)++;
+    }
 
     // Update non-state attributes first in a tight loop.
     for (i = PMA_STATE_BITS_PER_PAGE; i < PMA_BITS_PER_PAGE; i++)

@@ -119,6 +119,12 @@ typedef enum
      * and did not call the scrubber idle
      */
     NV_PMA_CHEAP_SCRUB_PENDING,
+    /* the retry after the first wait, with no frame freed since the first pass */
+    NV_PMA_CHEAP_SCAN2_SKIPPED,
+    /* a contiguous allocation failed from the negative cache, without a scan */
+    NV_PMA_CHEAP_NEG_CACHE_HIT,
+    /* a failed contiguous allocation entered into the negative cache */
+    NV_PMA_CHEAP_NEG_CACHE_STORE,
     NV_PMA_CHEAP_EVENT_COUNT
 } nv_pma_cheap_event_t;
 
@@ -264,6 +270,8 @@ typedef struct
     NvU64 diag_ns;
     /* other allocations inside pmaAllocatePages() at entry */
     NvU32 in_flight;
+    /* failed from the negative cache, without a scan */
+    NvBool neg_cache_hit;
 } nv_pma_alloc_trace_t;
 
 /* Count one failed contiguous PMA allocation that took fail_ns. */
