@@ -151,6 +151,22 @@ typedef enum
 } nv_pma_from_top_skip_t;
 
 /*
+ * Small allocations and nv_pma_small_best_fit: placed in the smallest free
+ * runs they fit in, placed by the first fit instead (too few free pages
+ * for best fit, or none at all: the allocation failed or took evictable
+ * pages) or left to a placement of their own (a direction, an address
+ * range, a region, a minimum speed, localized or protected memory, the
+ * blacklist off).
+ */
+typedef enum
+{
+    NV_PMA_BEST_FIT_PLACED = 0,
+    NV_PMA_BEST_FIT_FALLBACK,
+    NV_PMA_BEST_FIT_SKIP,
+    NV_PMA_BEST_FIT_EVENT_COUNT
+} nv_pma_best_fit_event_t;
+
+/*
  * Details of the failed contiguous PMA allocations, read by
  * /proc/driver/nvidia/pma_contig_fail. The last_* fields of one failure are
  * written one by one, so two failures at once can mix them.
@@ -276,6 +292,8 @@ typedef struct
      * bottom, by nv_pma_from_top_skip_t
      */
     NvU64 from_top_skip[NV_PMA_FROM_TOP_SKIP_COUNT];
+    /* small allocations and nv_pma_small_best_fit, by nv_pma_best_fit_event_t */
+    NvU64 best_fit[NV_PMA_BEST_FIT_EVENT_COUNT];
 } nv_pma_contig_fail_t;
 
 typedef enum
@@ -320,6 +338,9 @@ typedef struct
     NvU32 scrub_calls;
     /* placed from the top of the region (nv_pma_large_from_top) */
     NvBool from_top;
+    /* small, to be placed by best fit (nv_pma_small_best_fit), and whether it was */
+    NvBool best_fit;
+    NvBool best_fit_used;
 } nv_pma_alloc_trace_t;
 
 /*
@@ -391,6 +412,16 @@ void NV_API_CALL os_pma_from_top_event(NvBool failed);
 
 /* Count one large contiguous allocation left at the bottom, and why. */
 void NV_API_CALL os_pma_from_top_skip_event(NvU32 reason);
+
+/*
+ * Whether an allocation of bytes, below nv_pma_large_threshold_kb, is placed
+ * in the smallest free run it fits in: the module parameter
+ * nv_pma_small_best_fit.
+ */
+NvBool NV_API_CALL os_pma_small_best_fit(NvU64 bytes);
+
+/* Count one small allocation by nv_pma_best_fit_event_t. */
+void NV_API_CALL os_pma_best_fit_event(NvU32 event);
 
 /*
  * Add one PMA allocation to the latency histograms: its trace, its whole

@@ -58,6 +58,8 @@ typedef struct pma_regmap
     NvBool bProtected;                /* The memory segment tracked by this regmap is protected (VPR/CPR) */
     volatile NvU64 *pFreeGeneration;  /* Bumped when frames may have become available, NULL if unused */
     NvU32 scanIgnoreMask;             /* Map planes the contiguous scan treats as clear, see below */
+    NvBool bScanBestFit;              /* Place the next scan in the smallest free run, see below */
+    NvBool bScanUsedBestFit;          /* The last scan placed its pages that way */
 } PMA_REGMAP;
 
 void pmaRegmapPrint(PMA_REGMAP *pMap);
@@ -77,6 +79,20 @@ void pmaRegmapSetFreeGeneration(void *pMap, volatile NvU64 *pFreeGeneration);
  * the allocations of the regmap share it. 0 restores the normal scan.
  */
 void pmaRegmapSetScanIgnoreMask(void *pMap, NvU32 mask);
+
+/*!
+ * @brief Makes the scans of the regmap place the pages of an allocation in
+ * the smallest free runs they fit in (best fit) instead of the first ones
+ * from the bottom, for the free pages only: the pass that looks at
+ * evictable pages keeps the first fit, and so do reverse and localized
+ * scans. Like the first fit, it leaves out the blocks that are localized
+ * (LOCALIZATION_STATE_IS_LOCALIZED). Whether pages are found does not
+ * change, only which. Set and reset it under the PMA lock around the
+ * scan it is meant for, like the ignore mask. Whether the last scan placed
+ * its pages that way is read with pmaRegmapScanUsedBestFit().
+ */
+void pmaRegmapSetScanBestFit(void *pMap, NvBool bBestFit);
+NvBool pmaRegmapScanUsedBestFit(void *pMap);
 
 void pmaRegmapCopyPlanes(PMA_REGMAP *pMap, NvU64 firstFrame, NvU64 numFrames,
                          NvU64 *pBuf, NvU64 planeWords);

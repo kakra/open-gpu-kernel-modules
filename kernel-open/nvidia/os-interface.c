@@ -1604,6 +1604,30 @@ void NV_API_CALL os_pma_from_top_skip_event(NvU32 reason)
         atomic64_inc(&nv_pma_from_top_skip[reason]);
 }
 
+//
+// Placement of the small allocations, below nv_pma_large_threshold_kb, in
+// the smallest free run they fit in, to keep them out of the long runs the
+// large ones need. Off by default; it can be changed at run time.
+//
+static int nv_pma_small_best_fit = 0;
+module_param(nv_pma_small_best_fit, int, 0644);
+MODULE_PARM_DESC(nv_pma_small_best_fit,
+                 "Place video memory allocations below nv_pma_large_threshold_kb in the smallest free run they fit in (1 = on; 0 = off, default)");
+
+static atomic64_t nv_pma_best_fit[NV_PMA_BEST_FIT_EVENT_COUNT];
+
+NvBool NV_API_CALL os_pma_small_best_fit(NvU64 bytes)
+{
+    return (READ_ONCE(nv_pma_small_best_fit) != 0) &&
+           (bytes < ((NvU64)READ_ONCE(nv_pma_large_threshold_kb) << 10));
+}
+
+void NV_API_CALL os_pma_best_fit_event(NvU32 event)
+{
+    if (event < NV_PMA_BEST_FIT_EVENT_COUNT)
+        atomic64_inc(&nv_pma_best_fit[event]);
+}
+
 static atomic64_t nv_pma_cf_t_total[NV_PMA_CF_T_COUNT];
 static atomic64_t nv_pma_cf_t_max[NV_PMA_CF_T_COUNT];
 static atomic64_t nv_pma_cf_t_last[NV_PMA_CF_T_COUNT];
@@ -1745,6 +1769,8 @@ void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
     stats->from_top_fail     = atomic64_read(&nv_pma_from_top_fail);
     for (i = 0; i < NV_PMA_FROM_TOP_SKIP_COUNT; i++)
         stats->from_top_skip[i] = atomic64_read(&nv_pma_from_top_skip[i]);
+    for (i = 0; i < NV_PMA_BEST_FIT_EVENT_COUNT; i++)
+        stats->best_fit[i] = atomic64_read(&nv_pma_best_fit[i]);
     stats->in_flight_total   = atomic64_read(&nv_pma_cf_in_flight_total);
     stats->in_flight_max     = atomic64_read(&nv_pma_cf_in_flight_max);
     stats->last_lock_wait_ns = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_LOCK_WAIT]);

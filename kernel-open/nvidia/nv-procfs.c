@@ -732,6 +732,9 @@ nv_procfs_read_pma_contig_fail(
     seq_printf(s, "from_top_skip_persist %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PERSIST]);
     seq_printf(s, "from_top_skip_partial %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PARTIAL]);
     seq_printf(s, "from_top_skip_placement %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PLACEMENT]);
+    seq_printf(s, "small_best_fit %llu\n", st.best_fit[NV_PMA_BEST_FIT_PLACED]);
+    seq_printf(s, "small_best_fit_fallback %llu\n", st.best_fit[NV_PMA_BEST_FIT_FALLBACK]);
+    seq_printf(s, "small_best_fit_skip %llu\n", st.best_fit[NV_PMA_BEST_FIT_SKIP]);
 
     return 0;
 }

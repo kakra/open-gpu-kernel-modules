@@ -220,6 +220,250 @@ static NvU64 alignDownToMod(NvU64 frame, NvU64 alignment, NvU64 mod)
 }
 
 //
+// Best fit: the frames of word w of the map within a localized block
+// (LOCALIZATION_STATE_IS_LOCALIZED), one bit per frame. The first fit skips
+// those blocks for allocations that are not localized, and so does best fit
+// by counting their frames as used. A block covers more frames than a word,
+// so a word touches at most two of them.
+//
+static NvU64
+_bestFitLocalizedWord(PMA_REGMAP *pRegmap, NvU64 w)
+{
+    NvU64 base  = pRegmap->localizedFrameBase;
+    NvU64 end   = base + pRegmap->localizedFrameCount;
+    NvU64 first = w << FRAME_TO_U64_SHIFT;
+    NvU64 last  = first + FRAME_TO_U64_SIZE - 1;
+    NvU64 mask  = 0;
+    NvU64 f;
+
+    if ((pRegmap->localizedFrameCount == 0) || (last < base) || (first >= end))
+        return 0;
+
+    for (f = NV_MAX(first, base); f <= last && f < end;
+         f = base + (PAGE_LOCAL_MAPIDX(f, base) + 1) * PMA_LOCALIZED_MEMORY_RESERVE_FRAMES)
+    {
+        NvU64 blockEnd = NV_MIN(base + (PAGE_LOCAL_MAPIDX(f, base) + 1) *
+                                PMA_LOCALIZED_MEMORY_RESERVE_FRAMES, end);
+        NvU64 bits;
+
+        if (!(pRegmap->localizationState[PAGE_LOCAL_MAPIDX(f, base)].status &
+              LOCALIZATION_STATE_IS_LOCALIZED))
+            continue;
+
+        // frames [f, min(blockEnd, last + 1)) of the word
+        bits = NV_U64_MAX << (f - first);
+        if (blockEnd <= last)
+            bits &= NV_U64_MAX >> (FRAME_TO_U64_SIZE - (blockEnd - first));
+        mask |= bits;
+    }
+    return mask;
+}
+
+//
+// Best fit: the frames of word w of the map that are in use in any plane the
+// scan looks at (all but scanIgnoreMask), or in a localized block, one bit
+// per frame.
+//
+static NV_FORCEINLINE NvU64
+_bestFitUsedWord(PMA_REGMAP *pRegmap, NvU64 w)
+{
+    NvU64 used = _bestFitLocalizedWord(pRegmap, w);
+    NvU32 i;
+
+    for (i = 0; i < PMA_BITS_PER_PAGE; i++)
+    {
+        if (!(pRegmap->scanIgnoreMask & NVBIT(i)))
+            used |= pRegmap->map[i][w];
+    }
+    return used;
+}
+
+//
+// Best fit: the next run of free frames at or after *pPos and up to
+// localEnd: [*pStart, *pEnd), with *pPos moved to its end. NV_FALSE if there
+// is none.
+//
+static NvBool
+_bestFitNextRun
+(
+    PMA_REGMAP *pRegmap,
+    NvU64      *pPos,
+    NvU64       localEnd,
+    NvU64      *pStart,
+    NvU64      *pEnd
+)
+{
+    NvU64 frame = *pPos;
+    NvU64 w, free, used;
+
+    if (frame > localEnd)
+        return NV_FALSE;
+
+    // First free frame
+    w = PAGE_MAPIDX(frame);
+    free = ~_bestFitUsedWord(pRegmap, w) & (NV_U64_MAX << PAGE_BITIDX(frame));
+    while (free == 0)
+    {
+        w++;
+        if ((w << FRAME_TO_U64_SHIFT) > localEnd)
+            return NV_FALSE;
+        free = ~_bestFitUsedWord(pRegmap, w);
+    }
+    frame = (w << FRAME_TO_U64_SHIFT) + portUtilCountTrailingZeros64(free);
+    if (frame > localEnd)
+        return NV_FALSE;
+    *pStart = frame;
+
+    // First frame in use after it, or the end of the range
+    used = _bestFitUsedWord(pRegmap, w) & (NV_U64_MAX << PAGE_BITIDX(frame));
+    while (used == 0)
+    {
+        w++;
+        if ((w << FRAME_TO_U64_SHIFT) > localEnd)
+            break;
+        used = _bestFitUsedWord(pRegmap, w);
+    }
+    frame = (used == 0) ? (localEnd + 1) :
+            NV_MIN((w << FRAME_TO_U64_SHIFT) + portUtilCountTrailingZeros64(used), localEnd + 1);
+    *pEnd = frame;
+    *pPos = frame;
+    return NV_TRUE;
+}
+
+//
+// Best fit for a contiguous allocation: the aligned start in the smallest
+// free run that holds numFrames, the lowest of equal ones, or -1. One pass
+// over the map of the range, ended early by a run of exactly numFrames.
+//
+static NvS64
+_scanContiguousBestFit
+(
+    PMA_REGMAP *pRegmap,
+    NvU64 numFrames,
+    NvU64 localStart,
+    NvU64 localEnd,
+    NvU64 frameAlignment,
+    NvU64 frameAlignmentPadding
+)
+{
+    NvU64 pos = localStart, start, end, bestLen = NV_U64_MAX;
+    NvS64 best = -1;
+
+    while (_bestFitNextRun(pRegmap, &pos, localEnd, &start, &end))
+    {
+        NvU64 aligned = alignUpToMod(start, frameAlignment, frameAlignmentPadding);
+
+        if ((aligned < end) && (end - aligned >= numFrames) && (end - start < bestLen))
+        {
+            bestLen = end - start;
+            best = (NvS64)aligned;
+            if (bestLen == numFrames)
+                break;
+        }
+    }
+    return best;
+}
+
+//
+// Best fit for a discontiguous allocation: numPages free pages of
+// framesPerPage frames, taken from the smallest free runs first. The first
+// pass counts the pages the runs hold by the length of the run (in pages,
+// runs of PMA_BEST_FIT_BUCKETS pages and more together), the second takes
+// all pages of the runs shorter than the length that completes the count
+// and as many as still needed of those of that length, lowest first; for
+// the longest runs it takes the smallest one first. Returns the number of
+// pages found, numPages or 0 (too few free pages: the caller falls back to
+// the first fit, which also looks at evictable pages).
+//
+#define PMA_BEST_FIT_BUCKETS 64
+
+static NvU64
+_scanDiscontiguousBestFit
+(
+    PMA_REGMAP *pRegmap,
+    NvU64 numPages,
+    NvU64 framesPerPage,
+    NvU64 localStart,
+    NvU64 localEnd,
+    NvU64 frameAlignment,
+    NvU64 frameAlignmentPadding,
+    NvU64 *pPages
+)
+{
+    NvU64 hist[PMA_BEST_FIT_BUCKETS + 1];
+    NvU64 pos, start, end, aligned, pages, sum = 0, quota, found = 0;
+    NvU64 bigStart = 0, bigEnd = 0, bigLen = NV_U64_MAX;
+    NvU32 b, limit;
+
+    portMemSet(hist, 0, sizeof(hist));
+
+    pos = localStart;
+    while (_bestFitNextRun(pRegmap, &pos, localEnd, &start, &end))
+    {
+        aligned = alignUpToMod(start, frameAlignment, frameAlignmentPadding);
+        if ((aligned >= end) || (end - aligned < framesPerPage))
+            continue;
+        pages = (end - aligned) / framesPerPage;
+        b = (NvU32)NV_MIN(pages, (NvU64)PMA_BEST_FIT_BUCKETS);
+        hist[b] += pages;
+        if ((b == PMA_BEST_FIT_BUCKETS) && (end - start < bigLen))
+        {
+            bigLen = end - start;
+            bigStart = aligned;
+            bigEnd = end;
+        }
+    }
+
+    for (limit = 1; limit <= PMA_BEST_FIT_BUCKETS; limit++)
+    {
+        if (sum + hist[limit] >= numPages)
+            break;
+        sum += hist[limit];
+    }
+    if (limit > PMA_BEST_FIT_BUCKETS)
+        return 0;
+
+    // Pages still needed from the runs of length limit
+    quota = numPages - sum;
+
+    // The longest runs: the smallest of them first
+    if ((limit == PMA_BEST_FIT_BUCKETS) && (bigLen != NV_U64_MAX))
+    {
+        for (aligned = bigStart; (quota != 0) && (aligned + framesPerPage <= bigEnd); aligned += framesPerPage)
+        {
+            pPages[found++] = aligned;
+            quota--;
+        }
+    }
+
+    pos = localStart;
+    while ((found < numPages) && _bestFitNextRun(pRegmap, &pos, localEnd, &start, &end))
+    {
+        aligned = alignUpToMod(start, frameAlignment, frameAlignmentPadding);
+        if ((aligned >= end) || (end - aligned < framesPerPage))
+            continue;
+        pages = (end - aligned) / framesPerPage;
+        b = (NvU32)NV_MIN(pages, (NvU64)PMA_BEST_FIT_BUCKETS);
+        if (b > limit)
+            continue;
+        if ((b == limit) && (limit == PMA_BEST_FIT_BUCKETS) && (aligned == bigStart))
+            continue;
+        for (; (aligned + framesPerPage <= end) && (found < numPages); aligned += framesPerPage)
+        {
+            if (b == limit)
+            {
+                if (quota == 0)
+                    break;
+                quota--;
+            }
+            pPages[found++] = aligned;
+        }
+    }
+
+    return (found == numPages) ? numPages : 0;
+}
+
+//
 // Check whether the specified frame range is available completely for eviction
 //
 // Returns:
@@ -424,6 +668,25 @@ pmaRegmapSetScanIgnoreMask
 )
 {
     ((PMA_REGMAP *)pMap)->scanIgnoreMask = mask;
+}
+
+void
+pmaRegmapSetScanBestFit
+(
+    void   *pMap,
+    NvBool  bBestFit
+)
+{
+    ((PMA_REGMAP *)pMap)->bScanBestFit = bBestFit;
+}
+
+NvBool
+pmaRegmapScanUsedBestFit
+(
+    void *pMap
+)
+{
+    return ((PMA_REGMAP *)pMap)->bScanUsedBestFit;
 }
 
 void *
@@ -2076,7 +2339,16 @@ pmaRegmapScanContiguous
         localEnd = NV_MIN(localEnd, localizedFrameBase + localizedFrameCount - 1);
     }
 
-    if (!bReverseAlloc)
+    pRegmap->bScanUsedBestFit = NV_FALSE;
+
+    if (pRegmap->bScanBestFit && !bReverseAlloc && !bLocalizedAlloc)
+    {
+        // Same frames and planes as the first fit: a run exists for both or neither
+        frameFound = _scanContiguousBestFit(pRegmap, numFrames, localStart, localEnd,
+                                            frameAlignment, frameAlignmentPadding);
+        pRegmap->bScanUsedBestFit = (frameFound >= 0);
+    }
+    else if (!bReverseAlloc)
     {
         frameFound = _scanContiguousSearchLoop(pRegmap, numFrames, localStart, localEnd,
                                                frameAlignment, frameAlignmentPadding,
@@ -2210,6 +2482,26 @@ pmaRegmapScanDiscontiguous
         // Otherwise, ensure we only scan the localizable region.
         localStart = NV_MAX(localStart, localizedFrameBase);
         localEnd = NV_MIN(localEnd, localizedFrameBase + localizedFrameCount - 1);
+    }
+
+    pRegmap->bScanUsedBestFit = NV_FALSE;
+
+    //
+    // Best fit looks at free pages only; with too few of them the first fit
+    // below also collects the evictable ones.
+    //
+    if (pRegmap->bScanBestFit && !bReverseAlloc && !bLocalizedAlloc)
+    {
+        freeFound = _scanDiscontiguousBestFit(pRegmap, numPages, framesPerPage,
+            localStart, localEnd, frameAlignment, frameAlignmentPadding, freeList);
+        if (freeFound == numPages)
+        {
+            pRegmap->bScanUsedBestFit = NV_TRUE;
+            *numPagesAlloc = numPages;
+            totalFound = numPages;
+            goto alignAndReturn;
+        }
+        freeFound = 0;
     }
 
     //

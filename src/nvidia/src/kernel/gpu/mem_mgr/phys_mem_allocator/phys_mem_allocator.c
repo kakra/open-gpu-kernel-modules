@@ -824,6 +824,7 @@ _pmaAllocatePages
     NvBool bPredicted = NV_FALSE;
     NvBool bScrubNoRun = NV_FALSE;
     NvBool bNegCache = NV_FALSE;
+    NvBool bBestFit = NV_FALSE;
 
     if (pPma == NULL || pPages == NULL || allocationCount == 0
         || (pageSize != _PMA_64KB && pageSize != _PMA_128KB && pageSize != _PMA_2MB && pageSize != _PMA_512MB)
@@ -908,6 +909,33 @@ _pmaAllocatePages
         else
         {
             os_pma_from_top_skip_event(skip);
+        }
+    }
+
+    //
+    // The small allocations, below nv_pma_large_threshold_kb, can be placed
+    // in the smallest free runs they fit in (nv_pma_small_best_fit), so that
+    // they fill the holes the others left and keep the long runs whole.
+    // Allocations that ask for a direction, an address range, a region, a
+    // speed, localized or protected memory or the blacklist off keep their
+    // placement, and so does the NUMA path above. Best fit looks at the same
+    // frames as the first fit: a run, or enough pages, exists for both or
+    // for neither, so the negative cache and the check before the scrubber
+    // wait stay valid; only the free pages are placed that way, the pass
+    // that looks at evictable pages keeps the first fit.
+    //
+    if (!reverseFlag && os_pma_small_best_fit((NvU64)allocationCount * pageSize))
+    {
+        if (rangeFlag || localizedFlag || blacklistOffFlag ||
+            (flags & (PMA_ALLOCATE_SPECIFY_REGION_ID | PMA_ALLOCATE_SPECIFY_MINIMUM_SPEED |
+                      PMA_ALLOCATE_PROTECTED_REGION)))
+        {
+            os_pma_best_fit_event(NV_PMA_BEST_FIT_SKIP);
+        }
+        else
+        {
+            bBestFit = NV_TRUE;
+            pTrace->best_fit = NV_TRUE;
         }
     }
 
@@ -1171,8 +1199,14 @@ pmaAllocatePages_retry:
         NV_ASSERT(numPagesLeftToAllocate > 0);
 
         numPagesAllocatedThisTime = 0;
+        pmaRegmapSetScanBestFit(pMap, bBestFit);
         status = (*useFunc)(pMap, addrBase, rangeStart, rangeEnd, numPagesLeftToAllocate,
             curPages, pageSize, alignment, localizedFlag, localizedUgpuNum, &numPagesAllocatedThisTime, !tryEvict, reverseFlag);
+        if (bBestFit)
+        {
+            pTrace->best_fit_used = (status == NV_OK) && pmaRegmapScanUsedBestFit(pMap);
+            pmaRegmapSetScanBestFit(pMap, NV_FALSE);
+        }
 
         NV_ASSERT(numPagesAllocatedThisTime <= numPagesLeftToAllocate);
 
@@ -1793,6 +1827,9 @@ pmaAllocatePages
     os_pma_alloc_latency(&trace, failNs, status == NV_OK);
     if (trace.from_top)
         os_pma_from_top_event(status != NV_OK);
+    if (trace.best_fit)
+        os_pma_best_fit_event(trace.best_fit_used ? NV_PMA_BEST_FIT_PLACED :
+                                                    NV_PMA_BEST_FIT_FALLBACK);
 
     if (status == NV_OK)
         return status;
