@@ -563,6 +563,7 @@ static const char * const nv_vram_pressure_names[NV_VRAM_PRESSURE_EVENT_COUNT] =
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL] = "sysmem_block_reserve_refill",
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_FAIL] = "sysmem_block_reserve_refill_fail",
     [NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_LOW] = "sysmem_block_reserve_refill_low",
+    [NV_VRAM_PRESSURE_GEM_SYSMEM_ALLOC_OK] = "gem_sysmem_alloc_ok",
 };
 
 static int

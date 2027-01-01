@@ -88,6 +88,8 @@ typedef enum
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_FAIL,
     /* kernel: a refill of the pageblock reserve held a buddy block back for low free memory and found none in CMA. */
     NV_VRAM_PRESSURE_SYSMEM_BLOCK_RESERVE_REFILL_LOW,
+    /* nvidia-drm: the system memory fallback of an offscreen GEM allocation succeeded. */
+    NV_VRAM_PRESSURE_GEM_SYSMEM_ALLOC_OK,
     NV_VRAM_PRESSURE_EVENT_COUNT
 } nv_vram_pressure_event_t;
 

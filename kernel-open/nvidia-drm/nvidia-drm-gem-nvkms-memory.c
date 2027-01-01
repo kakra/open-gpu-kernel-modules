@@ -794,6 +794,8 @@ int nv_drm_gem_alloc_nvkms_memory_ioctl(struct drm_device *dev,
         os_vram_pressure_event(NV_VRAM_PRESSURE_GEM_SYSMEM_FALLBACK, p->memory_size);
         allocParams.useVideoMemory = false;
         pMemory = nvKms->allocateMemory(nv_dev->pDevice, &allocParams);
+        if (pMemory != NULL)
+            os_vram_pressure_event(NV_VRAM_PRESSURE_GEM_SYSMEM_ALLOC_OK, p->memory_size);
     }
 
     if (pMemory == NULL) {
