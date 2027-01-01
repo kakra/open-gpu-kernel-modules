@@ -88,13 +88,17 @@ static NvU32 maxZerosGet(NvU64 bits, NvU32* pStartPos) {
 
     // First count leading zeros
     NvU32 leadingZeros = portUtilCountLeadingZeros64(bits);
+    NvU32 endPos = FRAME_TO_U64_SIZE - leadingZeros;
     maxZeros = leadingZeros;
-    bestStartPos = FRAME_TO_U64_SIZE - leadingZeros;  // Start from MSB
-    currentPos = leadingZeros;
-    remainingBits <<= leadingZeros;
+    bestStartPos = endPos;  // Start from MSB
 
-    // Now look for internal sequences of zeros
-    while (currentPos < FRAME_TO_U64_SIZE) {
+    //
+    // Now look for the other sequences of zeros, from the LSB up to the
+    // highest set bit. The bits are shifted right as they are counted;
+    // the leading zeros are already counted and must not be shifted in at
+    // the bottom, where they would lengthen the lowest sequence.
+    //
+    while (currentPos < endPos) {
         // Skip ones
         NvU32 ones = portUtilCountTrailingZeros64(~remainingBits);
         if (ones == FRAME_TO_U64_SIZE) {
@@ -108,11 +112,11 @@ static NvU32 maxZerosGet(NvU64 bits, NvU32* pStartPos) {
             break;
         }
 
-        if (currentPos >= FRAME_TO_U64_SIZE) {
+        if (currentPos >= endPos) {
             break;
         }
 
-        // Count zeros
+        // Count zeros, up to the highest set bit
         NvU32 zeros = portUtilCountTrailingZeros64(remainingBits);
         if (zeros > maxZeros) {
             maxZeros = zeros;
