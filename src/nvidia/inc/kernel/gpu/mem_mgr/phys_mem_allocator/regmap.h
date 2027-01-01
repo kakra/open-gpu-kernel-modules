@@ -60,6 +60,7 @@ typedef struct pma_regmap
     NvU32 scanIgnoreMask;             /* Map planes the contiguous scan treats as clear, see below */
     NvBool bScanBestFit;              /* Place the next scan in the smallest free run, see below */
     NvBool bScanUsedBestFit;          /* The last scan placed its pages that way */
+    NvU64 scanStartFrame;             /* First frame the next scan looks at, see below */
 } PMA_REGMAP;
 
 void pmaRegmapPrint(PMA_REGMAP *pMap);
@@ -93,6 +94,50 @@ void pmaRegmapSetScanIgnoreMask(void *pMap, NvU32 mask);
  */
 void pmaRegmapSetScanBestFit(void *pMap, NvBool bBestFit);
 NvBool pmaRegmapScanUsedBestFit(void *pMap);
+
+/*!
+ * @brief Makes the scans of the regmap that name no address range and no
+ * localized memory start at frame startFrame of the region instead of its
+ * first frame, to keep the frames below for other allocations (the reserve
+ * of nv_pma_small_reserve_mb). Both passes, over free and over evictable
+ * pages, start there, in either direction. Set and reset it (0) under the
+ * PMA lock around the scan it is meant for, like the ignore mask. The start
+ * is capped by pmaRegmapReserveFrames(). A scan held there does not fall
+ * back to the frames below when it fails. It only limits the scans: the
+ * eviction of a discontiguous allocation picks its pages in the whole region.
+ */
+void pmaRegmapSetScanStart(void *pMap, NvU64 startFrame);
+
+/*!
+ * @brief The frames of a reserve of numFrames at the bottom of the region,
+ * capped to PMA_REGMAP_RESERVE_MAX_SHIFT (1/64) of the region, so that it
+ * never takes more than a small part of a small region. Its end is then
+ * rounded up to the next physical PMA_REGMAP_RESERVE_ALIGN (2 MiB)
+ * boundary, so that the memory above it starts on one, as the 2 MiB pages
+ * do; if that passes the cap, it is rounded down instead, and if no
+ * boundary lies within the capped reserve, it stays as it is. The result
+ * never decreases when numFrames grows.
+ */
+#define PMA_REGMAP_RESERVE_MAX_SHIFT 6
+#define PMA_REGMAP_RESERVE_ALIGN     (2ULL << 20)
+NvU64 pmaRegmapReserveFrames(void *pMap, NvU64 numFrames);
+
+/*!
+ * @brief The number of frames in [firstFrame, firstFrame + numFrames) of the
+ * region that are in use in any map plane. Call with the PMA lock held.
+ */
+NvU64 pmaRegmapCountUsedFrames(void *pMap, NvU64 firstFrame, NvU64 numFrames);
+
+/*!
+ * @brief The largest run of free frames and the number of free frames from
+ * frame firstFrame to the end of the region, and, if pLargestFreeAll is not
+ * NULL, the largest run of free frames in the whole region, in the same
+ * pass. Free means neither pinned nor unpinned, as for
+ * pmaRegmapGetLargestFree(). Call with the PMA lock held.
+ */
+void pmaRegmapGetFreeFrom(void *pMap, NvU64 firstFrame,
+                          NvU64 *pLargestFreeFrames, NvU64 *pFreeFrames,
+                          NvU64 *pLargestFreeAll);
 
 void pmaRegmapCopyPlanes(PMA_REGMAP *pMap, NvU64 firstFrame, NvU64 numFrames,
                          NvU64 *pBuf, NvU64 planeWords);

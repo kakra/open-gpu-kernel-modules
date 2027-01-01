@@ -132,6 +132,10 @@ _pmaScrubberIdle
 // frames (the retry after the scrubber wait) is entered as one that did not
 // allow eviction. Requests that name an address range, a region, a
 // speed or localized memory, or that turn the blacklist off, are not cached.
+// A scan that left out the reserve at the bottom of the region
+// (nv_pma_small_reserve_mb) looked at fewer frames: its failure stands only
+// for requests that start at the same frame or above, whatever the reserve
+// is by then.
 //
 #define PMA_NEG_CACHE_KEY_MASK (PMA_ALLOCATE_DONT_EVICT | PMA_ALLOCATE_PROTECTED_REGION | \
                                 PMA_ALLOCATE_NO_ZERO)
@@ -156,7 +160,8 @@ _pmaNegCacheLookup
     NvU64  frames,
     NvU64  alignment,
     NvU64  pageSize,
-    NvU32  flags
+    NvU32  flags,
+    NvU64  startFrame
 )
 {
     NvU32 key = flags & PMA_NEG_CACHE_KEY_MASK;
@@ -175,6 +180,8 @@ _pmaNegCacheLookup
             continue;
         if ((pEntry->key & PMA_ALLOCATE_DONT_EVICT) && !(key & PMA_ALLOCATE_DONT_EVICT))
             continue;
+        if (pEntry->startFrame > startFrame)
+            continue;
         if ((frames >= pEntry->frames) && (alignment >= pEntry->alignment))
             return NV_TRUE;
     }
@@ -191,7 +198,8 @@ _pmaNegCacheStore
     NvU64  frames,
     NvU64  alignment,
     NvU64  pageSize,
-    NvU32  flags
+    NvU32  flags,
+    NvU64  startFrame
 )
 {
     PMA_NEG_CACHE_ENTRY *pEntry;
@@ -206,7 +214,7 @@ _pmaNegCacheStore
         pPma->negCacheGen  = gen;
         pPma->negCacheNext = 0;
     }
-    else if (_pmaNegCacheLookup(pPma, frames, alignment, pageSize, flags))
+    else if (_pmaNegCacheLookup(pPma, frames, alignment, pageSize, flags, startFrame))
     {
         return;
     }
@@ -218,6 +226,7 @@ _pmaNegCacheStore
     pEntry->alignment = alignment;
     pEntry->pageSize  = pageSize;
     pEntry->key       = flags & PMA_NEG_CACHE_KEY_MASK;
+    pEntry->startFrame = startFrame;
     pEntry->bValid    = NV_TRUE;
     os_pma_cheap_event(NV_PMA_CHEAP_NEG_CACHE_STORE);
 }
@@ -825,6 +834,9 @@ _pmaAllocatePages
     NvBool bScrubNoRun = NV_FALSE;
     NvBool bNegCache = NV_FALSE;
     NvBool bBestFit = NV_FALSE;
+    NvBool bReserveSmall = NV_FALSE;
+    NvU64 reserveBytes = 0;
+    NvU64 reserveStart = 0;
 
     if (pPma == NULL || pPages == NULL || allocationCount == 0
         || (pageSize != _PMA_64KB && pageSize != _PMA_128KB && pageSize != _PMA_2MB && pageSize != _PMA_512MB)
@@ -940,6 +952,43 @@ _pmaAllocatePages
     }
 
     //
+    // Three classes with a reserve at the bottom of each region
+    // (nv_pma_small_reserve_mb): the small allocations, up to
+    // nv_pma_small_max_kb, are placed there first, and all others start
+    // above it, the ones below nv_pma_large_threshold_kb from there
+    // upwards, the large ones still from the top when placed from there.
+    // The small ones that live long, such as single 64 KiB pages, then no
+    // longer end up between the large ones. A small allocation that finds
+    // the reserve full goes above it like the others. Allocations with a
+    // placement of their own keep it, as for best fit, and may use the
+    // reserve. Only the start of the scan changes, not how it scans. The
+    // reserve is capped to 1/64 of each region (pmaRegmapReserveFrames).
+    // It is hard: a held allocation does not try the reserve before it
+    // fails, since the few medium ones that would fit once video memory
+    // is full would fill it, and the small ones that live long would be
+    // scattered again (reserve_held_would_fit counts what that costs).
+    // The eviction of a discontiguous allocation still looks at the whole
+    // region and may hand out pages in the reserve (see there).
+    //
+    if (os_pma_small_reserve((NvU64)allocationCount * pageSize, &reserveBytes, &bReserveSmall))
+    {
+        if (rangeFlag || localizedFlag || blacklistOffFlag ||
+            (flags & (PMA_ALLOCATE_SPECIFY_REGION_ID | PMA_ALLOCATE_SPECIFY_MINIMUM_SPEED |
+                      PMA_ALLOCATE_PROTECTED_REGION)))
+        {
+            os_pma_reserve_event(NV_PMA_RESERVE_SKIP);
+            reserveBytes = 0;
+            bReserveSmall = NV_FALSE;
+        }
+        else if (!bReserveSmall)
+        {
+            reserveStart = reserveBytes >> PMA_PAGE_SHIFT;
+            pTrace->reserve_held = NV_TRUE;
+            pTrace->reserve_frames = reserveStart;
+        }
+    }
+
+    //
     // Scrub on free is enabled for this allocation request if the feature is enabled and the
     // caller does not want to skip scrubber.
     // Caller may want to skip scrubber when it knows the memory is zero'ed or when we are
@@ -1048,7 +1097,7 @@ _pmaAllocatePages
 
         portSyncSpinlockAcquire(pPma->pPmaLock);
         bHit = _pmaNegCacheLookup(pPma, numFramesToAllocateTotal, alignment,
-                                  pageSize, flags);
+                                  pageSize, flags, reserveStart);
         portSyncSpinlockRelease(pPma->pPmaLock);
 
         if (bHit)
@@ -1200,12 +1249,45 @@ pmaAllocatePages_retry:
 
         numPagesAllocatedThisTime = 0;
         pmaRegmapSetScanBestFit(pMap, bBestFit);
+        pmaRegmapSetScanStart(pMap, reserveStart);
         status = (*useFunc)(pMap, addrBase, rangeStart, rangeEnd, numPagesLeftToAllocate,
             curPages, pageSize, alignment, localizedFlag, localizedUgpuNum, &numPagesAllocatedThisTime, !tryEvict, reverseFlag);
         if (bBestFit)
         {
             pTrace->best_fit_used = (status == NV_OK) && pmaRegmapScanUsedBestFit(pMap);
             pmaRegmapSetScanBestFit(pMap, NV_FALSE);
+        }
+        if (reserveBytes != 0)
+        {
+            NvU64 reserveFrames = pmaRegmapReserveFrames(pMap, reserveBytes >> PMA_PAGE_SHIFT);
+
+            // A small allocation with pages above the reserve found it full
+            if (bReserveSmall && (status == NV_OK))
+            {
+                NvU64 p;
+
+                for (p = 0; p < numPagesAllocatedThisTime; p++)
+                {
+                    NvU64 frame = (curPages[contigFlag ? 0 : p] - addrBase) >> PMA_PAGE_SHIFT;
+                    NvU64 last  = frame + (contigFlag ? numFramesToAllocateTotal : framesPerPage) - 1;
+
+                    if (last >= reserveFrames)
+                    {
+                        pTrace->reserve_overflow = NV_TRUE;
+                        break;
+                    }
+                    if (contigFlag)
+                        break;
+                }
+            }
+            //
+            // A sample: after the scan, before the pages of this allocation
+            // are marked, in the region scanned last, with every map plane
+            // (attributes such as scrubbing included) counted as used.
+            //
+            pTrace->reserve_used_bytes =
+                pmaRegmapCountUsedFrames(pMap, 0, reserveFrames) << PMA_PAGE_SHIFT;
+            pTrace->reserve_counted = NV_TRUE;
         }
 
         NV_ASSERT(numPagesAllocatedThisTime <= numPagesLeftToAllocate);
@@ -1255,6 +1337,8 @@ pmaAllocatePages_retry:
                 bScrubNoRun = NV_FALSE;
             }
         }
+
+        pmaRegmapSetScanStart(pMap, 0);
 
         //
         // Adjust the counts and the pointer within the array of pages for the
@@ -1366,6 +1450,28 @@ pmaAllocatePages_retry:
                                    status == NV_OK);
                 pTrace->helper_calls++;
                 pTrace->helper_status = status;
+
+                //
+                // The eviction may hand out pages of the whole region, the
+                // reserve included: UVM picks the chunks to evict itself, and
+                // keeping it out of the reserve could fail allocations that
+                // succeed today. Count an allocation held above the reserve
+                // that got pages in it that way.
+                //
+                if ((status == NV_OK) && (reserveStart != 0))
+                {
+                    NvU64 reserveFrames = pmaRegmapReserveFrames(pMap, reserveStart);
+                    NvU64 p;
+
+                    for (p = 0; p < numPagesLeftToAllocate; p++)
+                    {
+                        if (((curPages[p] - addrBase) >> PMA_PAGE_SHIFT) < reserveFrames)
+                        {
+                            pTrace->reserve_evict_intrusion = NV_TRUE;
+                            break;
+                        }
+                    }
+                }
             }
 
             if (status == NV_OK)
@@ -1575,7 +1681,7 @@ pmaAllocatePages_retry:
             portSyncSpinlockAcquire(pPma->pPmaLock);
             _pmaNegCacheStore(pPma, scanGen, numFramesToAllocateTotal, alignment,
                               pageSize, bScanEvict ? flags :
-                              (flags | PMA_ALLOCATE_DONT_EVICT));
+                              (flags | PMA_ALLOCATE_DONT_EVICT), reserveStart);
             portSyncSpinlockRelease(pPma->pPmaLock);
         }
         if (bScrubOnFree)
@@ -1743,7 +1849,7 @@ normal_exit:
     {
         _pmaNegCacheStore(pPma, scanGen, numFramesToAllocateTotal, alignment,
                           pageSize, bScanEvict ? flags :
-                          (flags | PMA_ALLOCATE_DONT_EVICT));
+                          (flags | PMA_ALLOCATE_DONT_EVICT), reserveStart);
     }
 
     if (blacklistOffFlag)
@@ -1783,6 +1889,56 @@ scrub_fatal:
 }
 
 /*
+ * The largest free run and the free memory of a failed contiguous
+ * allocation, over the regions its scan could use: those of its protection
+ * (PMA_ALLOCATE_PROTECTED_REGION), as pmaSelectRegionOrder() picks them.
+ * For one that was held above the reserve, only the frames above it count:
+ * the free frames in the reserve were not open to it, so counting them
+ * would make a full and scattered rest look like a large enough run
+ * (frag_fail, largest_fits, last_largest_free, last_free_bytes). Its
+ * largest free run in the whole region, reserve included, goes to
+ * pLargestFreeAll, in the same pass.
+ */
+static void
+_pmaGetFreeForRequest
+(
+    PMA   *pPma,
+    NvU32  flags,
+    NvU64  reserveFrames,
+    NvU64 *pLargestFree,
+    NvU64 *pFreeBytes,
+    NvU64 *pLargestFreeAll
+)
+{
+    NvU64 largestFrames, freeFrames, largestAllFrames;
+    NvU32 i;
+
+    *pLargestFree = 0;
+    *pFreeBytes = 0;
+    *pLargestFreeAll = 0;
+
+    portSyncSpinlockAcquire(pPma->pPmaLock);
+    for (i = 0; i < pPma->regSize; i++)
+    {
+        void *pMap = pPma->pRegions[i];
+
+        if (!!(flags & PMA_ALLOCATE_PROTECTED_REGION) ^
+            pPma->pRegDescriptors[i]->bProtected)
+            continue;
+
+        pmaRegmapGetFreeFrom(pMap, pmaRegmapReserveFrames(pMap, reserveFrames),
+                             &largestFrames, &freeFrames,
+                             (reserveFrames != 0) ? &largestAllFrames : NULL);
+        if (reserveFrames == 0)
+            largestAllFrames = largestFrames;
+        *pLargestFree = NV_MAX(*pLargestFree, largestFrames << PMA_PAGE_SHIFT);
+        *pLargestFreeAll = NV_MAX(*pLargestFreeAll, largestAllFrames << PMA_PAGE_SHIFT);
+        *pFreeBytes += freeFrames << PMA_PAGE_SHIFT;
+    }
+    portSyncSpinlockRelease(pPma->pPmaLock);
+}
+
+/*
  * Count the allocations that fail for lack of memory. For a contiguous one,
  * record the request, the largest free run and the free memory, so that
  * fragmentation can be told from placement. pmaGetLargestFree() and
@@ -1804,7 +1960,7 @@ pmaAllocatePages
 {
     static volatile NvU32 contigFailLogged;
     NV_STATUS status;
-    NvU64 bytes, largestFree, regionBase, largestOffset, freeBytes;
+    NvU64 bytes, largestFree, largestFreeAll, freeBytes;
     NvU32 flags;
     NvBool bEvictCb;
     NvU64 startNs, failNs, diagStartNs;
@@ -1830,6 +1986,18 @@ pmaAllocatePages
     if (trace.best_fit)
         os_pma_best_fit_event(trace.best_fit_used ? NV_PMA_BEST_FIT_PLACED :
                                                     NV_PMA_BEST_FIT_FALLBACK);
+    if (trace.reserve_counted)
+        os_pma_reserve_usage(trace.reserve_used_bytes);
+    if (trace.reserve_held)
+    {
+        os_pma_reserve_event((status == NV_OK) ? NV_PMA_RESERVE_HELD : NV_PMA_RESERVE_HELD_FAIL);
+        if (trace.reserve_evict_intrusion && (status == NV_OK))
+            os_pma_reserve_event(NV_PMA_RESERVE_EVICT_INTRUSION);
+    }
+    else if (trace.reserve_counted && (status == NV_OK))
+    {
+        os_pma_reserve_event(trace.reserve_overflow ? NV_PMA_RESERVE_OVERFLOW : NV_PMA_RESERVE_SMALL);
+    }
 
     if (status == NV_OK)
         return status;
@@ -1853,11 +2021,20 @@ pmaAllocatePages
     if (trace.neg_cache_hit)
         return status;
 
-    largestOffset = 0;
     diagStartNs = _pmaTimeNs();
-    pmaGetLargestFree(pPma, &largestFree, &regionBase, &largestOffset);
-    pmaGetFreeMemory(pPma, &freeBytes);
+    _pmaGetFreeForRequest(pPma, flags,
+                          trace.reserve_held ? trace.reserve_frames : 0,
+                          &largestFree, &freeBytes, &largestFreeAll);
     trace.diag_ns = _pmaTimeNs() - diagStartNs;
+
+    //
+    // The cost of holding it above the reserve: it found no run above the
+    // reserve, but one in the whole region, so it would have been placed
+    // without the reserve (the alignment is not checked, as for
+    // largest_fits).
+    //
+    if (trace.reserve_held && (largestFree < bytes) && (largestFreeAll >= bytes))
+        trace.reserve_would_fit_bytes = bytes;
     bEvictCb = (pPma->evictPagesCb != NULL);
 
     os_pma_contig_fail_event(bytes, pageSize, flags, largestFree, freeBytes,

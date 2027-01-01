@@ -1628,6 +1628,55 @@ void NV_API_CALL os_pma_best_fit_event(NvU32 event)
         atomic64_inc(&nv_pma_best_fit[event]);
 }
 
+//
+// A reserve at the bottom of each region for the small allocations, up to
+// nv_pma_small_max_kb: they are placed in it first, all others above it,
+// also when video memory above it is full (a hard reserve).
+// On by default with 96 MiB for allocations up to 64 KiB; both can be
+// changed at run time, nv_pma_small_reserve_mb=0 turns it off. PMA caps
+// the reserve to 1/64 of the region and ends it on a physical 2 MiB
+// boundary (pmaRegmapReserveFrames()).
+//
+static unsigned int nv_pma_small_reserve_mb = 96;
+module_param(nv_pma_small_reserve_mb, uint, 0644);
+MODULE_PARM_DESC(nv_pma_small_reserve_mb,
+                 "Keep the bottom MiB of each video memory region, at most 1/64 of it and ending on a 2 MiB boundary, for allocations up to nv_pma_small_max_kb only, also when the rest is full (default 96; 0 = off)");
+
+static unsigned int nv_pma_small_max_kb = 64;
+module_param(nv_pma_small_max_kb, uint, 0644);
+MODULE_PARM_DESC(nv_pma_small_max_kb,
+                 "Largest allocation in KiB placed in the reserve of nv_pma_small_reserve_mb (default 64)");
+
+static atomic64_t nv_pma_reserve[NV_PMA_RESERVE_EVENT_COUNT];
+static atomic64_t nv_pma_reserve_used;
+static atomic64_t nv_pma_reserve_peak;
+static atomic64_t nv_pma_reserve_would_fit;
+static atomic64_t nv_pma_reserve_would_fit_bytes;
+
+NvBool NV_API_CALL os_pma_small_reserve(NvU64 bytes, NvU64 *pReserveBytes, NvBool *pSmall)
+{
+    NvU64 reserve = (NvU64)READ_ONCE(nv_pma_small_reserve_mb) << 20;
+
+    *pReserveBytes = reserve;
+    *pSmall = (bytes <= ((NvU64)READ_ONCE(nv_pma_small_max_kb) << 10));
+    return reserve != 0;
+}
+
+void NV_API_CALL os_pma_reserve_event(NvU32 event)
+{
+    if (event < NV_PMA_RESERVE_EVENT_COUNT)
+        atomic64_inc(&nv_pma_reserve[event]);
+}
+
+static void nv_atomic64_max(atomic64_t *v, NvU64 val);
+
+void NV_API_CALL os_pma_reserve_usage(NvU64 bytes)
+{
+    atomic64_set(&nv_pma_reserve_used, bytes);
+    nv_atomic64_max(&nv_pma_reserve_peak, bytes);
+}
+
+
 static atomic64_t nv_pma_cf_t_total[NV_PMA_CF_T_COUNT];
 static atomic64_t nv_pma_cf_t_max[NV_PMA_CF_T_COUNT];
 static atomic64_t nv_pma_cf_t_last[NV_PMA_CF_T_COUNT];
@@ -1771,6 +1820,12 @@ void NV_API_CALL os_pma_contig_fail_get(nv_pma_contig_fail_t *stats)
         stats->from_top_skip[i] = atomic64_read(&nv_pma_from_top_skip[i]);
     for (i = 0; i < NV_PMA_BEST_FIT_EVENT_COUNT; i++)
         stats->best_fit[i] = atomic64_read(&nv_pma_best_fit[i]);
+    for (i = 0; i < NV_PMA_RESERVE_EVENT_COUNT; i++)
+        stats->reserve[i] = atomic64_read(&nv_pma_reserve[i]);
+    stats->reserve_used_bytes = atomic64_read(&nv_pma_reserve_used);
+    stats->reserve_peak_bytes = atomic64_read(&nv_pma_reserve_peak);
+    stats->reserve_held_would_fit = atomic64_read(&nv_pma_reserve_would_fit);
+    stats->reserve_held_would_fit_bytes = atomic64_read(&nv_pma_reserve_would_fit_bytes);
     stats->in_flight_total   = atomic64_read(&nv_pma_cf_in_flight_total);
     stats->in_flight_max     = atomic64_read(&nv_pma_cf_in_flight_max);
     stats->last_lock_wait_ns = atomic64_read(&nv_pma_cf_t_last[NV_PMA_CF_T_LOCK_WAIT]);
@@ -1845,6 +1900,12 @@ void NV_API_CALL os_pma_contig_fail_trace(const nv_pma_alloc_trace_t *trace)
     atomic64_set(&nv_pma_cf_last_free_before_scrub, trace->free_frames_before_scrub);
     atomic64_set(&nv_pma_cf_last_free_after_scrub, trace->free_frames_after_scrub);
     atomic64_set(&nv_pma_cf_last_scrub_retired, trace->scrub_retired);
+
+    if (trace->reserve_would_fit_bytes != 0)
+    {
+        atomic64_inc(&nv_pma_reserve_would_fit);
+        atomic64_add(trace->reserve_would_fit_bytes, &nv_pma_reserve_would_fit_bytes);
+    }
 
     nv_pma_cf_time(NV_PMA_CF_T_LOCK_WAIT, trace->lock_wait_ns);
     nv_pma_cf_time(NV_PMA_CF_T_SCAN1, trace->scan_ns[0]);

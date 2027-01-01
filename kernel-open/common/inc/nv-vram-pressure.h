@@ -167,6 +167,28 @@ typedef enum
 } nv_pma_best_fit_event_t;
 
 /*
+ * The reserve at the bottom of the region (nv_pma_small_reserve_mb):
+ * small allocations (up to nv_pma_small_max_kb) placed within it, placed
+ * above it (because it was full, or with nv_pma_small_best_fit in a
+ * smaller run above it), the others held above it and placed, and those
+ * held that failed for any reason (no memory above the reserve, a hit of
+ * the negative cache, too little memory at all), and allocations with a
+ * placement of their own, which are not held (see
+ * nv_pma_best_fit_event_t); and the held ones that got pages within the
+ * reserve by eviction, which looks at the whole region.
+ */
+typedef enum
+{
+    NV_PMA_RESERVE_SMALL = 0,
+    NV_PMA_RESERVE_OVERFLOW,
+    NV_PMA_RESERVE_HELD,
+    NV_PMA_RESERVE_HELD_FAIL,
+    NV_PMA_RESERVE_SKIP,
+    NV_PMA_RESERVE_EVICT_INTRUSION,
+    NV_PMA_RESERVE_EVENT_COUNT
+} nv_pma_reserve_event_t;
+
+/*
  * Details of the failed contiguous PMA allocations, read by
  * /proc/driver/nvidia/pma_contig_fail. The last_* fields of one failure are
  * written one by one, so two failures at once can mix them.
@@ -294,6 +316,18 @@ typedef struct
     NvU64 from_top_skip[NV_PMA_FROM_TOP_SKIP_COUNT];
     /* small allocations and nv_pma_small_best_fit, by nv_pma_best_fit_event_t */
     NvU64 best_fit[NV_PMA_BEST_FIT_EVENT_COUNT];
+    /* the reserve of nv_pma_small_reserve_mb, by nv_pma_reserve_event_t */
+    NvU64 reserve[NV_PMA_RESERVE_EVENT_COUNT];
+    /*
+     * bytes in use in the reserve, sampled after the scan of the last
+     * allocation that counted it, in the region it scanned last, and the
+     * most seen (see nv_procfs_read_pma_contig_fail())
+     */
+    NvU64 reserve_used_bytes;
+    NvU64 reserve_peak_bytes;
+    /* reserve_held_fail that would have fit without the reserve, and their bytes */
+    NvU64 reserve_held_would_fit;
+    NvU64 reserve_held_would_fit_bytes;
 } nv_pma_contig_fail_t;
 
 typedef enum
@@ -341,6 +375,19 @@ typedef struct
     /* small, to be placed by best fit (nv_pma_small_best_fit), and whether it was */
     NvBool best_fit;
     NvBool best_fit_used;
+    /*
+     * the reserve (nv_pma_small_reserve_mb): held above it, a small one
+     * placed above it, and whether the bytes in use in it were counted
+     */
+    NvBool reserve_held;
+    NvBool reserve_overflow;
+    NvBool reserve_counted;
+    NvBool reserve_evict_intrusion;
+    NvU64  reserve_used_bytes;
+    /* frames of the reserve a held one was kept above, before the cap */
+    NvU64  reserve_frames;
+    /* bytes of a failed held one that would have fit without the reserve */
+    NvU64  reserve_would_fit_bytes;
 } nv_pma_alloc_trace_t;
 
 /*
@@ -422,6 +469,20 @@ NvBool NV_API_CALL os_pma_small_best_fit(NvU64 bytes);
 
 /* Count one small allocation by nv_pma_best_fit_event_t. */
 void NV_API_CALL os_pma_best_fit_event(NvU32 event);
+
+/*
+ * The reserve at the bottom of the region for an allocation of bytes:
+ * NV_TRUE if it is on (nv_pma_small_reserve_mb), with its size in
+ * *pReserveBytes and in *pSmall whether the allocation may be placed in it
+ * (up to nv_pma_small_max_kb).
+ */
+NvBool NV_API_CALL os_pma_small_reserve(NvU64 bytes, NvU64 *pReserveBytes, NvBool *pSmall);
+
+/* Count one allocation by nv_pma_reserve_event_t. */
+void NV_API_CALL os_pma_reserve_event(NvU32 event);
+
+/* Note the bytes in use in the reserve after an allocation. */
+void NV_API_CALL os_pma_reserve_usage(NvU64 bytes);
 
 /*
  * Add one PMA allocation to the latency histograms: its trace, its whole

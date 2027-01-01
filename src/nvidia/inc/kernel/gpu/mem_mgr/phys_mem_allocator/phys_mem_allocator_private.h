@@ -118,6 +118,7 @@ typedef struct
     NvU64   alignment;                                          // Alignment of the start, a power of two
     NvU64   pageSize;
     NvU32   key;                                                // PMA_ALLOCATE_* flags that select where to look
+    NvU64   startFrame;                                         // First frame of the region the scan looked at (nv_pma_small_reserve_mb)
     NvBool  bValid;
 } PMA_NEG_CACHE_ENTRY;
 

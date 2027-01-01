@@ -689,6 +689,143 @@ pmaRegmapScanUsedBestFit
     return ((PMA_REGMAP *)pMap)->bScanUsedBestFit;
 }
 
+void
+pmaRegmapSetScanStart
+(
+    void  *pMap,
+    NvU64  startFrame
+)
+{
+    ((PMA_REGMAP *)pMap)->scanStartFrame = pmaRegmapReserveFrames(pMap, startFrame);
+}
+
+NvU64
+pmaRegmapReserveFrames
+(
+    void  *pMap,
+    NvU64  numFrames
+)
+{
+    PMA_REGMAP *pRegmap = (PMA_REGMAP *)pMap;
+    NvU64 cap = pRegmap->totalFrames >> PMA_REGMAP_RESERVE_MAX_SHIFT;
+    NvU64 frames = NV_MIN(numFrames, cap);
+    NvU64 end, up, down;
+
+    if (frames == 0)
+        return 0;
+
+    //
+    // End the reserve on a physical PMA_REGMAP_RESERVE_ALIGN boundary, so
+    // that the memory above it starts on one: round up, unless that passes
+    // the cap, then down, unless no boundary lies within the reserve.
+    // Rounding is monotone in numFrames, as the negative cache needs.
+    //
+    end  = pRegmap->addrBase + (frames << PMA_PAGE_SHIFT);
+    up   = NV_ALIGN_UP64(end, PMA_REGMAP_RESERVE_ALIGN);
+    down = NV_ALIGN_DOWN64(end, PMA_REGMAP_RESERVE_ALIGN);
+    if (((up - pRegmap->addrBase) >> PMA_PAGE_SHIFT) <= cap)
+        return (up - pRegmap->addrBase) >> PMA_PAGE_SHIFT;
+    if (down > pRegmap->addrBase)
+        return (down - pRegmap->addrBase) >> PMA_PAGE_SHIFT;
+    return frames;
+}
+
+NvU64
+pmaRegmapCountUsedFrames
+(
+    void  *pMap,
+    NvU64  firstFrame,
+    NvU64  numFrames
+)
+{
+    PMA_REGMAP *pRegmap = (PMA_REGMAP *)pMap;
+    NvU64 end, w, used, count = 0;
+    NvU32 i;
+
+    end = NV_MIN(firstFrame + numFrames, pRegmap->totalFrames);
+    for (w = PAGE_MAPIDX(firstFrame); (w << FRAME_TO_U64_SHIFT) < end; w++)
+    {
+        used = 0;
+        for (i = 0; i < PMA_BITS_PER_PAGE; i++)
+            used |= pRegmap->map[i][w];
+        if ((w << FRAME_TO_U64_SHIFT) < firstFrame)
+            used &= NV_U64_MAX << PAGE_BITIDX(firstFrame);
+        if (((w + 1) << FRAME_TO_U64_SHIFT) > end)
+            used &= NV_U64_MAX >> (FRAME_TO_U64_SIZE - PAGE_BITIDX(end));
+        count += nvPopCount64(used);
+    }
+    return count;
+}
+
+void
+pmaRegmapGetFreeFrom
+(
+    void  *pMap,
+    NvU64  firstFrame,
+    NvU64 *pLargestFreeFrames,
+    NvU64 *pFreeFrames,
+    NvU64 *pLargestFreeAll
+)
+{
+    PMA_REGMAP *pRegmap = (PMA_REGMAP *)pMap;
+    NvU64 w, used, all, run = 0, largest = 0, free = 0;
+    NvU64 runAll = 0, largestAll = 0;
+    NvU64 end = pRegmap->totalFrames;
+    NvU32 pos;
+
+    //
+    // The whole region only when asked for; the part below firstFrame is
+    // passed with the words of its own, then the rest once for both.
+    //
+    for (w = (pLargestFreeAll != NULL) ? 0 : PAGE_MAPIDX(firstFrame);
+         (w << FRAME_TO_U64_SHIFT) < end; w++)
+    {
+        all = pRegmap->map[MAP_IDX_ALLOC_UNPIN][w] |
+              pRegmap->map[MAP_IDX_ALLOC_PIN][w];
+        // Frames past the region count as used
+        if (((w + 1) << FRAME_TO_U64_SHIFT) > end)
+            all |= NV_U64_MAX << PAGE_BITIDX(end);
+
+        if (pLargestFreeAll != NULL)
+        {
+            if (all == 0)
+                runAll += FRAME_TO_U64_SIZE;
+            else
+            {
+                runAll += portUtilCountTrailingZeros64(all);
+                largestAll = NV_MAX(largestAll, runAll);
+                largestAll = NV_MAX(largestAll, (NvU64)maxZerosGet(all, &pos));
+                runAll = portUtilCountLeadingZeros64(all);
+            }
+        }
+
+        if (((w + 1) << FRAME_TO_U64_SHIFT) <= firstFrame)
+            continue;
+
+        // Frames below firstFrame count as used
+        used = all;
+        if ((w << FRAME_TO_U64_SHIFT) < firstFrame)
+            used |= ~(NV_U64_MAX << PAGE_BITIDX(firstFrame));
+
+        free += FRAME_TO_U64_SIZE - nvPopCount64(used);
+        if (used == 0)
+        {
+            run += FRAME_TO_U64_SIZE;
+            continue;
+        }
+        run += portUtilCountTrailingZeros64(used);
+        largest = NV_MAX(largest, run);
+        largest = NV_MAX(largest, (NvU64)maxZerosGet(used, &pos));
+        run = portUtilCountLeadingZeros64(used);
+    }
+    largest = NV_MAX(largest, run);
+
+    *pLargestFreeFrames = largest;
+    *pFreeFrames = free;
+    if (pLargestFreeAll != NULL)
+        *pLargestFreeAll = NV_MAX(largestAll, runAll);
+}
+
 void *
 pmaRegmapInit
 (
@@ -2338,6 +2475,16 @@ pmaRegmapScanContiguous
         localStart = NV_MAX(localStart, localizedFrameBase);
         localEnd = NV_MIN(localEnd, localizedFrameBase + localizedFrameCount - 1);
     }
+    else if ((rangeStart == 0) && (rangeEnd == 0) && (pRegmap->scanStartFrame != 0))
+    {
+        // Leave the reserve at the bottom of the region to others
+        localStart = NV_MAX(localStart, pRegmap->scanStartFrame);
+        if (localStart > localEnd)
+        {
+            *numPagesAlloc = 0;
+            return NV_ERR_NO_MEMORY;
+        }
+    }
 
     pRegmap->bScanUsedBestFit = NV_FALSE;
 
@@ -2482,6 +2629,16 @@ pmaRegmapScanDiscontiguous
         // Otherwise, ensure we only scan the localizable region.
         localStart = NV_MAX(localStart, localizedFrameBase);
         localEnd = NV_MIN(localEnd, localizedFrameBase + localizedFrameCount - 1);
+    }
+    else if ((rangeStart == 0) && (rangeEnd == 0) && (pRegmap->scanStartFrame != 0))
+    {
+        // Leave the reserve at the bottom of the region to others
+        localStart = NV_MAX(localStart, pRegmap->scanStartFrame);
+        if (localStart > localEnd)
+        {
+            *numPagesAlloc = 0;
+            return NV_ERR_NO_MEMORY;
+        }
     }
 
     pRegmap->bScanUsedBestFit = NV_FALSE;

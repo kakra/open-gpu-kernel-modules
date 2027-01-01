@@ -591,14 +591,18 @@ NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
 
 /*
  * Diagnostic: details of the failed contiguous PMA video memory allocations.
- * largest_free is the largest free run over all PMA regions, sampled right
- * after the failure; largest_fits counts the failures where that run was at
- * least as large as the request, so placement (range, alignment, region)
- * rather than fragmentation refused them; total_fits counts those with
- * enough free memory in total, frag_fail those of them without a run large
- * enough. The *_ns fields are durations: of the failed contiguous
- * allocations, of all failures for lack of memory (nomem_*), and of the
- * eviction attempts inside the allocator, failed or not (evict_*).
+ * largest_free is the largest free run over the PMA regions the allocation
+ * could use (those of its protection), sampled right after the failure,
+ * and free_bytes their free memory; for an allocation held above the
+ * reserve (reserve_held) both only count the frames above it, since the
+ * reserve was not open to it. largest_fits counts the failures
+ * where that run was at least as large as the request, so placement (range,
+ * alignment, region) rather than fragmentation refused them; total_fits
+ * counts those with enough free memory in total, frag_fail those of them
+ * without a run large enough. The *_ns fields are durations: of the
+ * failed contiguous allocations, of all failures for lack of memory
+ * (nomem_*), and of the eviction attempts inside the allocator, failed or
+ * not (evict_*).
  * contig_* and pages_* count the entries into the two eviction helpers and the
  * eviction callbacks they called. For each failed contiguous allocation,
  * fail_no_helper counts those that called no helper, fail_helper_failed
@@ -615,6 +619,17 @@ NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(vram_pressure);
  * The failures from the negative cache (cheap_neg_cache_hit) are not in
  * count and the fields that follow it, which describe failures that
  * scanned; vram_pressure counts them in pma_contig_fail.
+ * reserve_* count the allocations by nv_pma_reserve_event_t. The reserve
+ * is hard: reserve_held_fail counts every failure of an allocation held
+ * above it, for whatever reason (no run above the reserve, a hit of the
+ * negative cache, too little memory at all), discontiguous ones included.
+ * reserve_held_would_fit counts the contiguous ones among them that
+ * scanned and would have found a run in the whole region, reserve
+ * included (alignment not checked), and their bytes: what the reserve
+ * cost. reserve_used_bytes and reserve_peak_bytes are samples, taken
+ * after the scan of an allocation that counts the reserve and before its
+ * pages are marked, in the last region it scanned; frames with only an
+ * attribute set (being scrubbed, evicted, blacklisted) count as used.
  */
 /* Names of the nv_pma_cheap_event_t counters, in order. */
 static const char * const nv_pma_cheap_names[NV_PMA_CHEAP_EVENT_COUNT] =
@@ -635,107 +650,123 @@ nv_procfs_read_pma_contig_fail(
     void *v
 )
 {
-    nv_pma_contig_fail_t st;
+    nv_pma_contig_fail_t *st;
     unsigned int i;
 
-    os_pma_contig_fail_get(&st);
+    // Too large for the stack
+    st = kzalloc(sizeof(*st), GFP_KERNEL);
+    if (st == NULL)
+        return -ENOMEM;
+
+    os_pma_contig_fail_get(st);
 
     seq_printf(s, "now_ns %llu\n", ktime_get_ns());
-    seq_printf(s, "count %llu\n", st.count);
-    seq_printf(s, "last_ns %llu\n", st.last_ns);
-    seq_printf(s, "last_bytes %llu\n", st.last_bytes);
-    seq_printf(s, "max_bytes %llu\n", st.max_bytes);
-    seq_printf(s, "last_page_size %llu\n", st.last_page_size);
-    seq_printf(s, "last_flags 0x%llx\n", st.last_flags);
-    seq_printf(s, "last_largest_free %llu\n", st.last_largest_free);
-    seq_printf(s, "min_largest_free %llu\n", st.min_largest_free);
-    seq_printf(s, "last_free_bytes %llu\n", st.last_free_bytes);
-    seq_printf(s, "evict_cb %llu\n", st.evict_cb);
-    seq_printf(s, "largest_fits %llu\n", st.largest_fits);
-    seq_printf(s, "total_fits %llu\n", st.total_fits);
-    seq_printf(s, "frag_fail %llu\n", st.frag_fail);
-    seq_printf(s, "fail_ns_total %llu\n", st.fail_ns_total);
-    seq_printf(s, "fail_ns_max %llu\n", st.fail_ns_max);
-    seq_printf(s, "last_fail_ns %llu\n", st.last_fail_ns);
-    seq_printf(s, "nomem_ns_total %llu\n", st.nomem_ns_total);
-    seq_printf(s, "nomem_ns_max %llu\n", st.nomem_ns_max);
-    seq_printf(s, "evict_attempts %llu\n", st.evict_attempts);
-    seq_printf(s, "evict_success %llu\n", st.evict_success);
-    seq_printf(s, "evict_ns_total %llu\n", st.evict_ns_total);
-    seq_printf(s, "evict_ns_max %llu\n", st.evict_ns_max);
-    seq_printf(s, "contig_entries %llu\n", st.contig_entries);
-    seq_printf(s, "contig_cb_calls %llu\n", st.contig_cb_calls);
-    seq_printf(s, "pages_entries %llu\n", st.pages_entries);
-    seq_printf(s, "pages_cb_calls %llu\n", st.pages_cb_calls);
-    seq_printf(s, "fail_no_helper %llu\n", st.fail_no_helper);
-    seq_printf(s, "fail_helper_failed %llu\n", st.fail_helper_failed);
-    seq_printf(s, "fail_scrub_retired %llu\n", st.fail_scrub_retired);
-    seq_printf(s, "last_helper_calls %llu\n", st.last_helper_calls);
-    seq_printf(s, "last_helper_status 0x%llx\n", st.last_helper_status);
-    seq_printf(s, "last_scrub_waited %llu\n", st.last_scrub_waited);
-    seq_printf(s, "last_free_frames_before_scrub %llu\n", st.last_free_frames_before_scrub);
-    seq_printf(s, "last_free_frames_after_scrub %llu\n", st.last_free_frames_after_scrub);
-    seq_printf(s, "last_scrub_retired %llu\n", st.last_scrub_retired);
-    seq_printf(s, "lock_wait_ns_total %llu\n", st.lock_wait_ns_total);
-    seq_printf(s, "lock_wait_ns_max %llu\n", st.lock_wait_ns_max);
-    seq_printf(s, "scan1_ns_total %llu\n", st.scan1_ns_total);
-    seq_printf(s, "scan1_ns_max %llu\n", st.scan1_ns_max);
-    seq_printf(s, "scrub1_ns_total %llu\n", st.scrub1_ns_total);
-    seq_printf(s, "scrub1_ns_max %llu\n", st.scrub1_ns_max);
-    seq_printf(s, "scrub1_items %llu\n", st.scrub1_items);
-    seq_printf(s, "scan2_ns_total %llu\n", st.scan2_ns_total);
-    seq_printf(s, "scan2_ns_max %llu\n", st.scan2_ns_max);
-    seq_printf(s, "scrub2_ns_total %llu\n", st.scrub2_ns_total);
-    seq_printf(s, "scrub2_ns_max %llu\n", st.scrub2_ns_max);
-    seq_printf(s, "scrub2_items %llu\n", st.scrub2_items);
-    seq_printf(s, "diag_ns_total %llu\n", st.diag_ns_total);
-    seq_printf(s, "diag_ns_max %llu\n", st.diag_ns_max);
-    seq_printf(s, "precheck_ns_total %llu\n", st.precheck_ns_total);
-    seq_printf(s, "precheck_ns_max %llu\n", st.precheck_ns_max);
-    seq_printf(s, "in_flight_total %llu\n", st.in_flight_total);
-    seq_printf(s, "in_flight_max %llu\n", st.in_flight_max);
-    seq_printf(s, "last_lock_wait_ns %llu\n", st.last_lock_wait_ns);
-    seq_printf(s, "last_scan1_ns %llu\n", st.last_scan1_ns);
-    seq_printf(s, "last_scrub1_ns %llu\n", st.last_scrub1_ns);
-    seq_printf(s, "last_scan2_ns %llu\n", st.last_scan2_ns);
-    seq_printf(s, "last_scrub2_ns %llu\n", st.last_scrub2_ns);
-    seq_printf(s, "last_in_flight %llu\n", st.last_in_flight);
-    seq_printf(s, "alloc_lock_count %llu\n", st.alloc_lock_count);
-    seq_printf(s, "alloc_lock_wait_ns_total %llu\n", st.alloc_lock_wait_ns_total);
-    seq_printf(s, "alloc_lock_wait_ns_max %llu\n", st.alloc_lock_wait_ns_max);
-    seq_printf(s, "vidmem_fail %llu\n", st.vidmem_fail);
-    seq_printf(s, "vidmem_phys_default %llu\n", st.vidmem_phys[0]);
-    seq_printf(s, "vidmem_phys_noncontiguous %llu\n", st.vidmem_phys[1]);
-    seq_printf(s, "vidmem_phys_contiguous %llu\n", st.vidmem_phys[2]);
-    seq_printf(s, "vidmem_phys_allow_noncontiguous %llu\n", st.vidmem_phys[3]);
-    seq_printf(s, "vidmem_format_pitch %llu\n", st.vidmem_format[0]);
-    seq_printf(s, "vidmem_format_swizzled %llu\n", st.vidmem_format[1]);
-    seq_printf(s, "vidmem_format_block_linear %llu\n", st.vidmem_format[2]);
-    seq_printf(s, "vidmem_format_other %llu\n", st.vidmem_format[3]);
-    seq_printf(s, "vidmem_iso %llu\n", st.vidmem_iso);
-    seq_printf(s, "vidmem_plain %llu\n", st.vidmem_plain);
+    seq_printf(s, "count %llu\n", st->count);
+    seq_printf(s, "last_ns %llu\n", st->last_ns);
+    seq_printf(s, "last_bytes %llu\n", st->last_bytes);
+    seq_printf(s, "max_bytes %llu\n", st->max_bytes);
+    seq_printf(s, "last_page_size %llu\n", st->last_page_size);
+    seq_printf(s, "last_flags 0x%llx\n", st->last_flags);
+    seq_printf(s, "last_largest_free %llu\n", st->last_largest_free);
+    seq_printf(s, "min_largest_free %llu\n", st->min_largest_free);
+    seq_printf(s, "last_free_bytes %llu\n", st->last_free_bytes);
+    seq_printf(s, "evict_cb %llu\n", st->evict_cb);
+    seq_printf(s, "largest_fits %llu\n", st->largest_fits);
+    seq_printf(s, "total_fits %llu\n", st->total_fits);
+    seq_printf(s, "frag_fail %llu\n", st->frag_fail);
+    seq_printf(s, "fail_ns_total %llu\n", st->fail_ns_total);
+    seq_printf(s, "fail_ns_max %llu\n", st->fail_ns_max);
+    seq_printf(s, "last_fail_ns %llu\n", st->last_fail_ns);
+    seq_printf(s, "nomem_ns_total %llu\n", st->nomem_ns_total);
+    seq_printf(s, "nomem_ns_max %llu\n", st->nomem_ns_max);
+    seq_printf(s, "evict_attempts %llu\n", st->evict_attempts);
+    seq_printf(s, "evict_success %llu\n", st->evict_success);
+    seq_printf(s, "evict_ns_total %llu\n", st->evict_ns_total);
+    seq_printf(s, "evict_ns_max %llu\n", st->evict_ns_max);
+    seq_printf(s, "contig_entries %llu\n", st->contig_entries);
+    seq_printf(s, "contig_cb_calls %llu\n", st->contig_cb_calls);
+    seq_printf(s, "pages_entries %llu\n", st->pages_entries);
+    seq_printf(s, "pages_cb_calls %llu\n", st->pages_cb_calls);
+    seq_printf(s, "fail_no_helper %llu\n", st->fail_no_helper);
+    seq_printf(s, "fail_helper_failed %llu\n", st->fail_helper_failed);
+    seq_printf(s, "fail_scrub_retired %llu\n", st->fail_scrub_retired);
+    seq_printf(s, "last_helper_calls %llu\n", st->last_helper_calls);
+    seq_printf(s, "last_helper_status 0x%llx\n", st->last_helper_status);
+    seq_printf(s, "last_scrub_waited %llu\n", st->last_scrub_waited);
+    seq_printf(s, "last_free_frames_before_scrub %llu\n", st->last_free_frames_before_scrub);
+    seq_printf(s, "last_free_frames_after_scrub %llu\n", st->last_free_frames_after_scrub);
+    seq_printf(s, "last_scrub_retired %llu\n", st->last_scrub_retired);
+    seq_printf(s, "lock_wait_ns_total %llu\n", st->lock_wait_ns_total);
+    seq_printf(s, "lock_wait_ns_max %llu\n", st->lock_wait_ns_max);
+    seq_printf(s, "scan1_ns_total %llu\n", st->scan1_ns_total);
+    seq_printf(s, "scan1_ns_max %llu\n", st->scan1_ns_max);
+    seq_printf(s, "scrub1_ns_total %llu\n", st->scrub1_ns_total);
+    seq_printf(s, "scrub1_ns_max %llu\n", st->scrub1_ns_max);
+    seq_printf(s, "scrub1_items %llu\n", st->scrub1_items);
+    seq_printf(s, "scan2_ns_total %llu\n", st->scan2_ns_total);
+    seq_printf(s, "scan2_ns_max %llu\n", st->scan2_ns_max);
+    seq_printf(s, "scrub2_ns_total %llu\n", st->scrub2_ns_total);
+    seq_printf(s, "scrub2_ns_max %llu\n", st->scrub2_ns_max);
+    seq_printf(s, "scrub2_items %llu\n", st->scrub2_items);
+    seq_printf(s, "diag_ns_total %llu\n", st->diag_ns_total);
+    seq_printf(s, "diag_ns_max %llu\n", st->diag_ns_max);
+    seq_printf(s, "precheck_ns_total %llu\n", st->precheck_ns_total);
+    seq_printf(s, "precheck_ns_max %llu\n", st->precheck_ns_max);
+    seq_printf(s, "in_flight_total %llu\n", st->in_flight_total);
+    seq_printf(s, "in_flight_max %llu\n", st->in_flight_max);
+    seq_printf(s, "last_lock_wait_ns %llu\n", st->last_lock_wait_ns);
+    seq_printf(s, "last_scan1_ns %llu\n", st->last_scan1_ns);
+    seq_printf(s, "last_scrub1_ns %llu\n", st->last_scrub1_ns);
+    seq_printf(s, "last_scan2_ns %llu\n", st->last_scan2_ns);
+    seq_printf(s, "last_scrub2_ns %llu\n", st->last_scrub2_ns);
+    seq_printf(s, "last_in_flight %llu\n", st->last_in_flight);
+    seq_printf(s, "alloc_lock_count %llu\n", st->alloc_lock_count);
+    seq_printf(s, "alloc_lock_wait_ns_total %llu\n", st->alloc_lock_wait_ns_total);
+    seq_printf(s, "alloc_lock_wait_ns_max %llu\n", st->alloc_lock_wait_ns_max);
+    seq_printf(s, "vidmem_fail %llu\n", st->vidmem_fail);
+    seq_printf(s, "vidmem_phys_default %llu\n", st->vidmem_phys[0]);
+    seq_printf(s, "vidmem_phys_noncontiguous %llu\n", st->vidmem_phys[1]);
+    seq_printf(s, "vidmem_phys_contiguous %llu\n", st->vidmem_phys[2]);
+    seq_printf(s, "vidmem_phys_allow_noncontiguous %llu\n", st->vidmem_phys[3]);
+    seq_printf(s, "vidmem_format_pitch %llu\n", st->vidmem_format[0]);
+    seq_printf(s, "vidmem_format_swizzled %llu\n", st->vidmem_format[1]);
+    seq_printf(s, "vidmem_format_block_linear %llu\n", st->vidmem_format[2]);
+    seq_printf(s, "vidmem_format_other %llu\n", st->vidmem_format[3]);
+    seq_printf(s, "vidmem_iso %llu\n", st->vidmem_iso);
+    seq_printf(s, "vidmem_plain %llu\n", st->vidmem_plain);
     for (i = 0; i < NV_PMA_VIDMEM_TYPES; i++)
     {
-        if (st.vidmem_type[i] != 0)
-            seq_printf(s, "vidmem_type_%u %llu\n", i, st.vidmem_type[i]);
+        if (st->vidmem_type[i] != 0)
+            seq_printf(s, "vidmem_type_%u %llu\n", i, st->vidmem_type[i]);
     }
-    seq_printf(s, "last_vidmem_attr 0x%llx\n", st.last_vidmem_attr);
-    seq_printf(s, "last_vidmem_attr2 0x%llx\n", st.last_vidmem_attr2);
-    seq_printf(s, "last_vidmem_owner 0x%llx\n", st.last_vidmem_owner);
-    seq_printf(s, "last_vidmem_type %llu\n", st.last_vidmem_type);
-    seq_printf(s, "last_vidmem_bytes %llu\n", st.last_vidmem_bytes);
+    seq_printf(s, "last_vidmem_attr 0x%llx\n", st->last_vidmem_attr);
+    seq_printf(s, "last_vidmem_attr2 0x%llx\n", st->last_vidmem_attr2);
+    seq_printf(s, "last_vidmem_owner 0x%llx\n", st->last_vidmem_owner);
+    seq_printf(s, "last_vidmem_type %llu\n", st->last_vidmem_type);
+    seq_printf(s, "last_vidmem_bytes %llu\n", st->last_vidmem_bytes);
     for (i = 0; i < NV_PMA_CHEAP_EVENT_COUNT; i++)
-        seq_printf(s, "%s %llu\n", nv_pma_cheap_names[i], st.cheap[i]);
-    seq_printf(s, "from_top %llu\n", st.from_top);
-    seq_printf(s, "from_top_fail %llu\n", st.from_top_fail);
-    seq_printf(s, "from_top_skip_unpinned %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_UNPINNED]);
-    seq_printf(s, "from_top_skip_persist %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PERSIST]);
-    seq_printf(s, "from_top_skip_partial %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PARTIAL]);
-    seq_printf(s, "from_top_skip_placement %llu\n", st.from_top_skip[NV_PMA_FROM_TOP_SKIP_PLACEMENT]);
-    seq_printf(s, "small_best_fit %llu\n", st.best_fit[NV_PMA_BEST_FIT_PLACED]);
-    seq_printf(s, "small_best_fit_fallback %llu\n", st.best_fit[NV_PMA_BEST_FIT_FALLBACK]);
-    seq_printf(s, "small_best_fit_skip %llu\n", st.best_fit[NV_PMA_BEST_FIT_SKIP]);
+        seq_printf(s, "%s %llu\n", nv_pma_cheap_names[i], st->cheap[i]);
+    seq_printf(s, "from_top %llu\n", st->from_top);
+    seq_printf(s, "from_top_fail %llu\n", st->from_top_fail);
+    seq_printf(s, "from_top_skip_unpinned %llu\n", st->from_top_skip[NV_PMA_FROM_TOP_SKIP_UNPINNED]);
+    seq_printf(s, "from_top_skip_persist %llu\n", st->from_top_skip[NV_PMA_FROM_TOP_SKIP_PERSIST]);
+    seq_printf(s, "from_top_skip_partial %llu\n", st->from_top_skip[NV_PMA_FROM_TOP_SKIP_PARTIAL]);
+    seq_printf(s, "from_top_skip_placement %llu\n", st->from_top_skip[NV_PMA_FROM_TOP_SKIP_PLACEMENT]);
+    seq_printf(s, "small_best_fit %llu\n", st->best_fit[NV_PMA_BEST_FIT_PLACED]);
+    seq_printf(s, "small_best_fit_fallback %llu\n", st->best_fit[NV_PMA_BEST_FIT_FALLBACK]);
+    seq_printf(s, "small_best_fit_skip %llu\n", st->best_fit[NV_PMA_BEST_FIT_SKIP]);
+    seq_printf(s, "reserve_small %llu\n", st->reserve[NV_PMA_RESERVE_SMALL]);
+    seq_printf(s, "reserve_overflow %llu\n", st->reserve[NV_PMA_RESERVE_OVERFLOW]);
+    seq_printf(s, "reserve_held %llu\n", st->reserve[NV_PMA_RESERVE_HELD]);
+    seq_printf(s, "reserve_held_fail %llu\n", st->reserve[NV_PMA_RESERVE_HELD_FAIL]);
+    seq_printf(s, "reserve_skip %llu\n", st->reserve[NV_PMA_RESERVE_SKIP]);
+    seq_printf(s, "reserve_evict_intrusion %llu\n", st->reserve[NV_PMA_RESERVE_EVICT_INTRUSION]);
+    seq_printf(s, "reserve_used_bytes %llu\n", st->reserve_used_bytes);
+    seq_printf(s, "reserve_peak_bytes %llu\n", st->reserve_peak_bytes);
+    seq_printf(s, "reserve_held_would_fit %llu\n", st->reserve_held_would_fit);
+    seq_printf(s, "reserve_held_would_fit_bytes %llu\n", st->reserve_held_would_fit_bytes);
 
+    kfree(st);
     return 0;
 }
 
