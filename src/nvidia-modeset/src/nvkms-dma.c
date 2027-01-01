@@ -210,6 +210,7 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
     volatile NvU32 *pNotifier = pDevEvo->core->notifierDma.cpuAddress;
     NvU64 startTime = 0;
     NvU64 stuckStartTime = 0;
+    NvU64 maxStartTime = 0;
     NvU32 lastGet = 0;
 
     nvAssert(pNotifier != NULL);
@@ -263,6 +264,23 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
                          "Display core channel made no progress "
                          "(%d:0x%08x, GET 0x%x, PUT 0x%x); "
                          "giving up waiting for the notification.",
+                         sd, val, get, p->put_offset);
+            return TRUE;
+        }
+
+        /*
+         * GET that keeps moving without reaching PUT, such as a channel
+         * that loops or goes back and forth, restarts the timeout above
+         * for ever. Bound the whole wait as well, at three times the
+         * timeout for a stopped channel.
+         */
+        if (nvExceedsTimeoutUSec(pDevEvo, &maxStartTime,
+                                 3 * NV_EVO_NOTIFIER_STUCK_TIMEOUT_USEC)) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+                         "Display core channel did not complete the "
+                         "notification in time "
+                         "(%d:0x%08x, GET 0x%x, PUT 0x%x); "
+                         "giving up waiting for it.",
                          sd, val, get, p->put_offset);
             return TRUE;
         }
