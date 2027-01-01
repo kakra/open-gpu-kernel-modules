@@ -70,6 +70,8 @@ typedef enum
     NV_FIX_HIT_GVAS_FREE_STRAY_NODE,
     /* RM: freeing a VA block dropped a mapping node outside the block. */
     NV_FIX_HIT_GVAS_FREE_ORPHAN_NODE,
+    /* RM: freeing a VA block gave up on a mapping node it failed to take out. */
+    NV_FIX_HIT_GVAS_FREE_LOOP_ABORTED,
     NV_FIX_HIT_EVENT_COUNT
 } nv_fix_hit_event_t;
 

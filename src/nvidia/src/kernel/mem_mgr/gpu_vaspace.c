@@ -1409,13 +1409,16 @@ _gvaspaceInternalFree
         //
         // If the mapping is still there, trying again fails the same way
         // forever with the RM locks held. Leak the remaining mapping nodes
-        // instead.
+        // instead. This is a workaround for a state whose cause isn't
+        // known, so count it instead of hiding it.
         //
         if ((NULL != pMapNode) && (pMapNode->keyStart == mapLo))
         {
             NV_PRINTF(LEVEL_ERROR,
                       "Failed to unmap leaked mapping 0x%llx-0x%llx in VA block 0x%llx-0x%llx\n",
                       mapLo, mapHi, pMemBlock->begin, pMemBlock->end);
+            os_fix_hit_event(NV_FIX_HIT_GVAS_FREE_LOOP_ABORTED,
+                             pMemBlock->end - pMemBlock->begin + 1);
             break;
         }
     }
